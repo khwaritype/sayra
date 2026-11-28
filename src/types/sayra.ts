@@ -61,6 +61,8 @@ export interface SttStatusPayload {
   status: SttStatusCode;
   message: string;
   model?: string | null;
+  device?: string | null;
+  computeType?: string | null;
 }
 
 export interface SttTranscriptPayload {

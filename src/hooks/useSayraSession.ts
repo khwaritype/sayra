@@ -74,6 +74,7 @@ export function useSayraSession() {
   const [sttDetail, setSttDetail] = useState<string>(
     'Siap menggunakan faster-whisper lokal',
   );
+  const [sttBackendLabel, setSttBackendLabel] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] =
     useState<SttDownloadProgressPayload | null>(null);
 
@@ -264,6 +265,11 @@ export function useSayraSession() {
   const handleSttStatus = useCallback((payload: SttStatusPayload) => {
     setSttStatus(payload.status);
     setSttDetail(payload.message);
+    if (payload.device && payload.computeType) {
+      setSttBackendLabel(
+        `${payload.device.toUpperCase()} · ${payload.computeType}`,
+      );
+    }
   }, []);
 
   const handleSttTranscript = useCallback((payload: SttTranscriptPayload) => {
@@ -364,6 +370,7 @@ export function useSayraSession() {
 
     if (isTauriRuntime()) {
       setSttStatus('loading_model');
+      setSttBackendLabel(null);
       setSttDetail(
         `Menyiapkan model lokal Whisper (${sttConfig?.activeModel ?? 'base'})...`,
       );
@@ -426,6 +433,7 @@ export function useSayraSession() {
       await sayraBridge.stopSession();
     } finally {
       setSttStatus('idle');
+      setSttBackendLabel(null);
       setSttDetail('Siap menggunakan faster-whisper lokal');
       setLifecycle('ready');
     }
@@ -548,7 +556,9 @@ export function useSayraSession() {
         stateLabel: mapSttStateLabel(sttStatus, isTauriEnv),
         detail:
           isTauriEnv || sttStatus === 'unavailable_in_browser'
-            ? sttDetail
+            ? sttBackendLabel && !sttDetail.includes(sttBackendLabel)
+              ? `${sttDetail} (${sttBackendLabel})`
+              : sttDetail
             : `Engine faster-whisper (Tauri Desktop) · Bahasa: ${selectedLanguageMeta.name}`,
         health: sttHealth,
       },
@@ -580,6 +590,7 @@ export function useSayraSession() {
     runtimeMode,
     selectedLanguageMeta.name,
     selectedMic,
+    sttBackendLabel,
     sttDetail,
     sttStatus,
   ]);

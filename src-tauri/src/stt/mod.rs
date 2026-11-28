@@ -24,6 +24,8 @@ pub struct SttStatusPayload {
     pub status: String,
     pub message: String,
     pub model: Option<String>,
+    pub device: Option<String>,
+    pub compute_type: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -61,6 +63,9 @@ enum WorkerEvent {
         status: String,
         message: String,
         model: Option<String>,
+        device: Option<String>,
+        #[serde(rename = "computeType")]
+        compute_type: Option<String>,
     },
     #[serde(rename = "transcript")]
     Transcript {
@@ -284,13 +289,26 @@ impl SttManager {
         let stdin_arc = Arc::new(Mutex::new(Some(stdin)));
         let child_arc = Arc::new(Mutex::new(Some(child)));
 
-        // Drain stderr so pipe never blocks
+        // Buffer recent stderr lines so unexpected native crashes include diagnostics
+        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         if let Some(err_stream) = stderr {
+            let tail_clone = Arc::clone(&stderr_tail);
             thread::Builder::new()
                 .name("sayra-stt-stderr".to_string())
                 .spawn(move || {
                     let reader = BufReader::new(err_stream);
-                    for _line in reader.lines().map_while(Result::ok) {}
+                    for line in reader.lines().map_while(Result::ok) {
+                        let trimmed = line.trim().to_string();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(mut buf) = tail_clone.lock() {
+                            buf.push(trimmed);
+                            if buf.len() > 8 {
+                                buf.remove(0);
+                            }
+                        }
+                    }
                 })
                 .ok();
         }
@@ -298,6 +316,7 @@ impl SttManager {
         // Thread 1: Read JSONL events from faster-whisper stdout
         let stdout_app = app.clone();
         let stdout_stop = Arc::clone(&stop_flag);
+        let stdout_stderr_tail = Arc::clone(&stderr_tail);
         let stdout_thread = thread::Builder::new()
             .name("sayra-stt-stdout".to_string())
             .spawn(move || {
@@ -311,6 +330,8 @@ impl SttManager {
                                 status,
                                 message,
                                 model,
+                                device,
+                                compute_type,
                             } => {
                                 let _ = stdout_app.emit(
                                     "stt-status",
@@ -318,6 +339,8 @@ impl SttManager {
                                         status,
                                         message,
                                         model,
+                                        device,
+                                        compute_type,
                                     },
                                 );
                             }
@@ -375,12 +398,21 @@ impl SttManager {
                 }
 
                 if !stdout_stop.load(Ordering::SeqCst) && !saw_explicit_error {
+                    let stderr_summary = stdout_stderr_tail
+                        .lock()
+                        .ok()
+                        .filter(|lines| !lines.is_empty())
+                        .map(|lines| format!(" Detail: {}", lines.join(" | ")))
+                        .unwrap_or_default();
                     let _ = stdout_app.emit(
                         "stt-error",
                         SttErrorPayload {
                             code: "STT_WORKER_EXITED".to_string(),
                             title: "Engine STT lokal berhenti".to_string(),
-                            message: "Worker faster-whisper berhenti mendadak. Pastikan paket faster-whisper terpasang dengan benar.".to_string(),
+                            message: format!(
+                                "Worker faster-whisper berhenti mendadak. Pastikan paket faster-whisper terpasang dengan benar.{}",
+                                stderr_summary
+                            ),
                             model: None,
                         },
                     );
@@ -489,6 +521,8 @@ impl SttManager {
                                             status,
                                             message,
                                             model,
+                                            device,
+                                            compute_type,
                                         } => {
                                             let _ = app.emit(
                                                 "stt-status",
@@ -496,6 +530,8 @@ impl SttManager {
                                                     status,
                                                     message,
                                                     model,
+                                                    device,
+                                                    compute_type,
                                                 },
                                             );
                                         }

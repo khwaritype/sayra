@@ -26,7 +26,13 @@ def emit(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def emit_status(status: str, message: str, model: Optional[str] = None) -> None:
+def emit_status(
+    status: str,
+    message: str,
+    model: Optional[str] = None,
+    device: Optional[str] = None,
+    compute_type: Optional[str] = None,
+) -> None:
     payload: dict[str, Any] = {
         "type": "status",
         "status": status,
@@ -34,6 +40,10 @@ def emit_status(status: str, message: str, model: Optional[str] = None) -> None:
     }
     if model:
         payload["model"] = model
+    if device:
+        payload["device"] = device
+    if compute_type:
+        payload["computeType"] = compute_type
     emit(payload)
 
 
@@ -49,16 +59,79 @@ def emit_error(code: str, title: str, message: str, model: Optional[str] = None)
     emit(payload)
 
 
-def detect_device_and_compute() -> tuple[str, str]:
-    """Select CUDA float16 if available via CTranslate2, otherwise CPU int8."""
+def build_backend_candidates() -> tuple[list[tuple[str, str]], list[str]]:
+    """
+    Build ordered (device, compute_type) candidates that are genuinely supported
+    by CTranslate2 at runtime.
+    - Never requests float16 on CPU.
+    - Verifies CUDA device count + supported CUDA compute types before proposing CUDA.
+    - Falls back safely to CPU (int8 -> int8_float32 -> float32).
+    """
+    candidates: list[tuple[str, str]] = []
+    notes: list[str] = []
+
     try:
         import ctranslate2  # type: ignore
+    except Exception as exc:
+        notes.append(f"CTranslate2 tidak dapat diimpor ({exc}); fallback ke CPU default.")
+        return [("cpu", "int8"), ("cpu", "float32")], notes
 
-        if ctranslate2.get_cuda_device_count() > 0:
-            return ("cuda", "float16")
-    except Exception:
-        pass
-    return ("cpu", "int8")
+    # 1. Probe CUDA only if device count > 0 and compute types query succeeds
+    try:
+        cuda_count = ctranslate2.get_cuda_device_count()
+    except Exception as exc:
+        cuda_count = 0
+        notes.append(f"Deteksi CUDA gagal ({exc}); menggunakan CPU.")
+
+    if cuda_count > 0:
+        try:
+            supported_cuda = set(ctranslate2.get_supported_compute_types("cuda"))
+            for ct in ("float16", "int8_float16", "int8", "float32"):
+                if ct in supported_cuda:
+                    candidates.append(("cuda", ct))
+            if not any(dev == "cuda" for dev, _ in candidates):
+                notes.append(
+                    f"CUDA terdeteksi ({cuda_count} GPU), tetapi tidak ada compute_type kompatibel ({sorted(supported_cuda)})."
+                )
+        except Exception as exc:
+            notes.append(
+                f"CUDA terdeteksi ({cuda_count} GPU), tetapi backend CUDA tidak siap ({exc}); beralih ke CPU."
+            )
+    else:
+        notes.append("GPU CUDA tidak terdeteksi; memilih mode CPU.")
+
+    # 2. Always append safe CPU candidates (NEVER float16 / int8_float16)
+    try:
+        supported_cpu = set(ctranslate2.get_supported_compute_types("cpu"))
+        for ct in ("int8", "int8_float32", "float32"):
+            if ct in supported_cpu:
+                candidates.append(("cpu", ct))
+    except Exception as exc:
+        notes.append(f"Query compute_type CPU gagal ({exc}); mencoba int8/float32.")
+
+    if not any(dev == "cpu" for dev, _ in candidates):
+        candidates.extend([("cpu", "int8"), ("cpu", "float32")])
+
+    # Deduplicate while preserving priority order
+    seen: set[tuple[str, str]] = set()
+    ordered: list[tuple[str, str]] = []
+    for pair in candidates:
+        if pair not in seen:
+            seen.add(pair)
+            ordered.append(pair)
+
+    return ordered, notes
+
+
+def is_model_missing_error(err_str: str) -> bool:
+    return (
+        "local_files_only" in err_str
+        or "not found" in err_str
+        or "cannot find" in err_str
+        or "entry not found" in err_str
+        or "no such file" in err_str
+        or "does not appear to have a file" in err_str
+    )
 
 
 def check_faster_whisper_installed() -> bool:
@@ -143,6 +216,8 @@ class StreamingSttSession:
         self.audio_queue: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=256)
         self.stop_event = threading.Event()
         self.model: Any = None
+        self.device: str = "cpu"
+        self.compute_type: str = "int8"
 
     def load_model_local_only(self) -> bool:
         if not check_faster_whisper_installed():
@@ -159,57 +234,75 @@ class StreamingSttSession:
         os.makedirs(self.models_dir, exist_ok=True)
         local_subdir = os.path.join(self.models_dir, self.model_name)
         model_ref = local_subdir if os.path.isdir(local_subdir) else self.model_name
-        device, compute_type = detect_device_and_compute()
+        candidates, probe_notes = build_backend_candidates()
+        attempt_failures: list[str] = list(probe_notes)
 
-        emit_status(
-            "loading_model",
-            f"Memuat model lokal Whisper \"{self.model_name}\" ({device.upper()})...",
-            model=self.model_name,
-        )
-
-        try:
-            # Strict local_files_only=True guarantees Sayra NEVER downloads models silently.
-            self.model = WhisperModel(
-                model_ref,
+        for device, compute_type in candidates:
+            emit_status(
+                "loading_model",
+                f"Memuat model lokal Whisper \"{self.model_name}\" ({device.upper()} · {compute_type})...",
+                model=self.model_name,
                 device=device,
                 compute_type=compute_type,
-                download_root=self.models_dir,
-                local_files_only=True,
             )
-            emit_status(
-                "ready",
-                f"STT siap ({self.model_name} · {device.upper()})",
-                model=self.model_name,
-            )
-            emit_status(
-                "listening",
-                f"Mendengarkan suara ({self.language})...",
-                model=self.model_name,
-            )
-            return True
-        except Exception as exc:
-            err_str = str(exc).lower()
-            if (
-                "local_files_only" in err_str
-                or "not found" in err_str
-                or "cannot find" in err_str
-                or "entry not found" in err_str
-                or "no such file" in err_str
-            ):
-                emit_error(
-                    "MODEL_NOT_FOUND",
-                    f"Model Whisper \"{self.model_name}\" belum tersedia",
-                    f"Model lokal \"{self.model_name}\" belum ada di \"{self.models_dir}\". Klik Unduh Model Lokal untuk mengunduhnya dengan tampilan progres.",
-                    model=self.model_name,
+
+            try:
+                # Strict local_files_only=True guarantees Sayra NEVER downloads models silently.
+                self.model = WhisperModel(
+                    model_ref,
+                    device=device,
+                    compute_type=compute_type,
+                    download_root=self.models_dir,
+                    local_files_only=True,
                 )
-            else:
-                emit_error(
-                    "STT_LOAD_FAILED",
-                    "Gagal memuat model STT lokal",
-                    f"Model \"{self.model_name}\" gagal dimuat ({exc}).",
+                self.device = device
+                self.compute_type = compute_type
+
+                backend_tag = f"{device.upper()} · {compute_type}"
+                fallback_note = ""
+                if device == "cpu":
+                    cuda_failure = next(
+                        (n for n in attempt_failures if n.startswith("cuda/")),
+                        None,
+                    )
+                    if cuda_failure:
+                        fallback_note = f" (Fallback dari CUDA: {cuda_failure})"
+
+                emit_status(
+                    "ready",
+                    f"STT siap ({self.model_name} · {backend_tag}){fallback_note}",
                     model=self.model_name,
+                    device=device,
+                    compute_type=compute_type,
                 )
-            return False
+                emit_status(
+                    "listening",
+                    f"Mendengarkan ({self.language}) · {self.model_name} · {backend_tag}",
+                    model=self.model_name,
+                    device=device,
+                    compute_type=compute_type,
+                )
+                return True
+            except Exception as exc:
+                err_str = str(exc).lower()
+                if is_model_missing_error(err_str):
+                    emit_error(
+                        "MODEL_NOT_FOUND",
+                        f"Model Whisper \"{self.model_name}\" belum tersedia",
+                        f"Model lokal \"{self.model_name}\" belum ada di \"{self.models_dir}\". Klik Unduh Model Lokal untuk mengunduhnya dengan tampilan progres.",
+                        model=self.model_name,
+                    )
+                    return False
+
+                attempt_failures.append(f"{device}/{compute_type}: {exc}")
+
+        emit_error(
+            "STT_LOAD_FAILED",
+            "Gagal memuat model STT lokal",
+            f"Model \"{self.model_name}\" gagal dimuat pada semua backend yang dicoba ({'; '.join(attempt_failures)}).",
+            model=self.model_name,
+        )
+        return False
 
     def transcribe_buffer(self, audio: np.ndarray, is_final: bool) -> str:
         beam_size = 2 if is_final else 1
@@ -285,6 +378,8 @@ class StreamingSttSession:
                         "transcribing",
                         "Menyelesaikan transkrip...",
                         model=self.model_name,
+                        device=self.device,
+                        compute_type=self.compute_type,
                     )
                     audio_arr = np.concatenate(speech_chunks)
                     try:
@@ -316,8 +411,10 @@ class StreamingSttSession:
                 last_partial_text = ""
                 emit_status(
                     "listening",
-                    f"Mendengarkan suara ({self.language})...",
+                    f"Mendengarkan ({self.language}) · {self.model_name} · {self.device.upper()} · {self.compute_type}",
                     model=self.model_name,
+                    device=self.device,
+                    compute_type=self.compute_type,
                 )
             elif (
                 speech_samples >= min_partial_samples
@@ -328,6 +425,8 @@ class StreamingSttSession:
                     "transcribing",
                     "Mentranskripsi suara...",
                     model=self.model_name,
+                    device=self.device,
+                    compute_type=self.compute_type,
                 )
                 audio_arr = np.concatenate(speech_chunks)
                 try:
@@ -427,8 +526,10 @@ def run_worker_stdio() -> int:
             session.language = new_lang
             emit_status(
                 "listening",
-                f"Mendengarkan suara ({new_lang})...",
+                f"Mendengarkan ({new_lang}) · {session.model_name} · {session.device.upper()} · {session.compute_type}",
                 model=session.model_name,
+                device=session.device,
+                compute_type=session.compute_type,
             )
 
         elif cmd_type == "stop":
