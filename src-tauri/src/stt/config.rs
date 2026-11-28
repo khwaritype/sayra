@@ -17,14 +17,50 @@ pub struct SttConfig {
     pub engine: String,
     pub active_model: String,
     pub default_language: String,
+    pub preferred_device: String,
+    pub cpu_compute_type: String,
     pub models_dir: String,
     pub available_models: Vec<SttModelOption>,
+}
+
+fn default_hf_hub_dir() -> Option<PathBuf> {
+    if let Ok(hf_hub) = std::env::var("HUGGINGFACE_HUB_CACHE") {
+        if !hf_hub.trim().is_empty() {
+            return Some(PathBuf::from(hf_hub));
+        }
+    }
+    if let Ok(hf_home) = std::env::var("HF_HOME") {
+        if !hf_home.trim().is_empty() {
+            return Some(PathBuf::from(hf_home).join("hub"));
+        }
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("huggingface")
+            .join("hub"),
+    )
+}
+
+fn dir_has_snapshot_model(hf_repo_dir: &Path) -> bool {
+    let snapshots = hf_repo_dir.join("snapshots");
+    if let Ok(entries) = std::fs::read_dir(&snapshots) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("model.bin").is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn is_model_installed(models_dir: &Path, model_id: &str) -> bool {
     let direct_dir = models_dir.join(model_id);
     if direct_dir.is_dir() {
-        // Check that model directory is non-empty (contains config.json / model.bin)
         if let Ok(mut entries) = std::fs::read_dir(&direct_dir) {
             if entries.next().is_some() {
                 return true;
@@ -32,12 +68,27 @@ pub fn is_model_installed(models_dir: &Path, model_id: &str) -> bool {
         }
     }
 
-    // Also detect HuggingFace cache layout if created by faster-whisper
-    let hf_cache_dir = models_dir.join(format!("models--Systran--faster-whisper-{}", model_id));
-    hf_cache_dir.is_dir()
+    let repo_folder = format!("models--Systran--faster-whisper-{}", model_id);
+    let local_hf_dir = models_dir.join(&repo_folder);
+    if dir_has_snapshot_model(&local_hf_dir) || local_hf_dir.is_dir() {
+        return true;
+    }
+
+    if let Some(hub_dir) = default_hf_hub_dir() {
+        let global_hf_dir = hub_dir.join(&repo_folder);
+        if dir_has_snapshot_model(&global_hf_dir) {
+            return true;
+        }
+    }
+
+    false
 }
 
-pub fn build_stt_config(active_model: &str, default_language: &str, models_dir: &PathBuf) -> SttConfig {
+pub fn build_stt_config(
+    active_model: &str,
+    default_language: &str,
+    models_dir: &PathBuf,
+) -> SttConfig {
     let catalog = vec![
         ("tiny", "Whisper Tiny", 75, "Paling ringan untuk CPU spesifikasi rendah"),
         ("base", "Whisper Base", 145, "Seimbang & cepat untuk development realtime (Default)"),
@@ -59,6 +110,8 @@ pub fn build_stt_config(active_model: &str, default_language: &str, models_dir: 
         engine: "faster-whisper".to_string(),
         active_model: active_model.to_string(),
         default_language: default_language.to_string(),
+        preferred_device: "auto".to_string(),
+        cpu_compute_type: "int8".to_string(),
         models_dir: models_dir.to_string_lossy().to_string(),
         available_models,
     }

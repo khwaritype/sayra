@@ -91,6 +91,8 @@ export interface SttConfig {
   engine: string;
   activeModel: string;
   defaultLanguage: string;
+  preferredDevice?: string;
+  cpuComputeType?: string;
   modelsDir: string;
   availableModels: SttModelOption[];
 }

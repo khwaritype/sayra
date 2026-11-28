@@ -2,6 +2,7 @@ pub mod config;
 
 use config::{build_stt_config, SttConfig};
 use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -10,6 +11,7 @@ use std::sync::{
     mpsc, Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(target_os = "windows")]
@@ -95,7 +97,35 @@ enum WorkerEvent {
 
 enum WorkerCommand {
     Standalone(PathBuf),
-    Python { program: String, script: PathBuf },
+    Python {
+        program: String,
+        prefix_args: Vec<String>,
+        script: PathBuf,
+    },
+}
+
+impl WorkerCommand {
+    fn describe(&self) -> String {
+        match self {
+            WorkerCommand::Standalone(exe) => exe.to_string_lossy().to_string(),
+            WorkerCommand::Python {
+                program,
+                prefix_args,
+                script,
+            } => {
+                if prefix_args.is_empty() {
+                    format!("{} -u {}", program, script.to_string_lossy())
+                } else {
+                    format!(
+                        "{} {} -u {}",
+                        program,
+                        prefix_args.join(" "),
+                        script.to_string_lossy()
+                    )
+                }
+            }
+        }
+    }
 }
 
 struct ActiveSttWorker {
@@ -113,6 +143,22 @@ pub struct SttManager {
     is_downloading: AtomicBool,
 }
 
+fn append_stt_log(log_path: &PathBuf, line: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let formatted = format!("[{}] {}", ts, line);
+    eprintln!("[sayra-stt] {}", line);
+
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(file, "{}", formatted);
+    }
+}
+
 impl SttManager {
     pub fn new() -> Self {
         Self {
@@ -128,6 +174,13 @@ impl SttManager {
             return local_dir.join("models");
         }
         PathBuf::from("./models")
+    }
+
+    pub fn resolve_stt_log_path(&self, app: &AppHandle) -> PathBuf {
+        if let Ok(local_dir) = app.path().app_local_data_dir() {
+            return local_dir.join("logs").join("stt.log");
+        }
+        PathBuf::from("./logs/stt.log")
     }
 
     pub fn get_config(&self, app: &AppHandle) -> SttConfig {
@@ -208,7 +261,6 @@ impl SttManager {
 
             if let Ok(mut child_guard) = worker.child.lock() {
                 if let Some(mut child) = child_guard.take() {
-                    // Give worker brief moment to flush, then terminate cleanly
                     for _ in 0..8 {
                         if let Ok(Some(_)) = child.try_wait() {
                             break;
@@ -240,6 +292,7 @@ impl SttManager {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let models_dir = self.resolve_models_dir(&app);
+        let log_path = self.resolve_stt_log_path(&app);
 
         {
             let mut lang_guard = self
@@ -249,9 +302,13 @@ impl SttManager {
             *lang_guard = language.clone();
         }
 
-        let worker_cmd = resolve_worker_command(&app).ok_or_else(|| {
-            "Runtime faster-whisper lokal belum ditemukan. Pastikan Python dan paket faster-whisper sudah terpasang di src-tauri/stt-worker.".to_string()
-        })?;
+        let worker_cmd = resolve_worker_command(&app, &log_path)?;
+        append_stt_log(
+            &log_path,
+            &format!("Starting STT worker: {}", worker_cmd.describe()),
+        );
+        append_stt_log(&log_path, &format!("STT model: {}", model_name));
+        append_stt_log(&log_path, &format!("STT language: {}", language));
 
         let mut cmd = build_os_command(&worker_cmd, &[]);
         cmd.stdin(Stdio::piped())
@@ -259,11 +316,16 @@ impl SttManager {
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|err| {
-            format!(
+            let msg = format!(
                 "Gagal menjalankan engine faster-whisper lokal ({}).",
                 err
-            )
+            );
+            append_stt_log(&log_path, &msg);
+            msg
         })?;
+
+        let pid = child.id();
+        append_stt_log(&log_path, &format!("STT worker started (pid={})", pid));
 
         let mut stdin = child
             .stdin
@@ -279,20 +341,26 @@ impl SttManager {
             "type": "init",
             "model": model_name,
             "language": language,
+            "device": "auto",
             "modelsDir": models_dir.to_string_lossy().to_string(),
         });
         writeln!(stdin, "{}", init_payload)
             .and_then(|_| stdin.flush())
-            .map_err(|err| format!("Gagal menginisialisasi worker STT: {}", err))?;
+            .map_err(|err| {
+                let msg = format!("Gagal menginisialisasi worker STT: {}", err);
+                append_stt_log(&log_path, &msg);
+                msg
+            })?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stdin_arc = Arc::new(Mutex::new(Some(stdin)));
         let child_arc = Arc::new(Mutex::new(Some(child)));
 
-        // Buffer recent stderr lines so unexpected native crashes include diagnostics
+        // Capture stderr diagnostics cleanly and join stderr before emitting exit errors
         let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        if let Some(err_stream) = stderr {
+        let stderr_thread = if let Some(err_stream) = stderr {
             let tail_clone = Arc::clone(&stderr_tail);
+            let err_log_path = log_path.clone();
             thread::Builder::new()
                 .name("sayra-stt-stderr".to_string())
                 .spawn(move || {
@@ -302,26 +370,32 @@ impl SttManager {
                         if trimmed.is_empty() {
                             continue;
                         }
+                        append_stt_log(&err_log_path, &trimmed);
                         if let Ok(mut buf) = tail_clone.lock() {
                             buf.push(trimmed);
-                            if buf.len() > 8 {
+                            if buf.len() > 12 {
                                 buf.remove(0);
                             }
                         }
                     }
                 })
-                .ok();
-        }
+                .ok()
+        } else {
+            None
+        };
 
         // Thread 1: Read JSONL events from faster-whisper stdout
         let stdout_app = app.clone();
         let stdout_stop = Arc::clone(&stop_flag);
         let stdout_stderr_tail = Arc::clone(&stderr_tail);
+        let stdout_child_arc = Arc::clone(&child_arc);
+        let stdout_log_path = log_path.clone();
         let stdout_thread = thread::Builder::new()
             .name("sayra-stt-stdout".to_string())
             .spawn(move || {
                 let reader = BufReader::new(stdout);
                 let mut saw_explicit_error = false;
+                let mut stderr_handle = stderr_thread;
 
                 for line in reader.lines().map_while(Result::ok) {
                     if let Ok(event) = serde_json::from_str::<WorkerEvent>(&line) {
@@ -333,6 +407,18 @@ impl SttManager {
                                 device,
                                 compute_type,
                             } => {
+                                if let Some(ref dev) = device {
+                                    append_stt_log(
+                                        &stdout_log_path,
+                                        &format!(
+                                            "STT status={} device={} compute_type={} msg={}",
+                                            status,
+                                            dev,
+                                            compute_type.as_deref().unwrap_or("unknown"),
+                                            message
+                                        ),
+                                    );
+                                }
                                 let _ = stdout_app.emit(
                                     "stt-status",
                                     SttStatusPayload {
@@ -369,6 +455,10 @@ impl SttManager {
                                 model,
                             } => {
                                 saw_explicit_error = true;
+                                append_stt_log(
+                                    &stdout_log_path,
+                                    &format!("STT worker error [{}]: {} - {}", code, title, message),
+                                );
                                 let _ = stdout_app.emit(
                                     "stt-error",
                                     SttErrorPayload {
@@ -394,25 +484,57 @@ impl SttManager {
                                 );
                             }
                         }
+                    } else if !line.trim().is_empty() {
+                        append_stt_log(
+                            &stdout_log_path,
+                            &format!("STT stdout (non-JSON): {}", line.trim()),
+                        );
                     }
                 }
 
+                // Wait for stderr thread to finish draining before building exit diagnostics
+                if let Some(handle) = stderr_handle.take() {
+                    let _ = handle.join();
+                }
+
                 if !stdout_stop.load(Ordering::SeqCst) && !saw_explicit_error {
+                    let exit_info = if let Ok(mut guard) = stdout_child_arc.try_lock() {
+                        if let Some(child) = guard.as_mut() {
+                            match child.wait() {
+                                Ok(status) => match status.code() {
+                                    Some(code) => format!("exit code {}", code),
+                                    None => "terminated by signal".to_string(),
+                                },
+                                Err(e) => format!("wait error: {}", e),
+                            }
+                        } else {
+                            "unknown exit".to_string()
+                        }
+                    } else {
+                        "stopping".to_string()
+                    };
+
                     let stderr_summary = stdout_stderr_tail
                         .lock()
                         .ok()
                         .filter(|lines| !lines.is_empty())
-                        .map(|lines| format!(" Detail: {}", lines.join(" | ")))
+                        .map(|lines| format!(" Stderr: {}", lines.join(" | ")))
                         .unwrap_or_default();
+
+                    let detail_msg = format!(
+                        "Worker faster-whisper berhenti ({}).{} Log: {}",
+                        exit_info,
+                        stderr_summary,
+                        stdout_log_path.to_string_lossy()
+                    );
+                    append_stt_log(&stdout_log_path, &detail_msg);
+
                     let _ = stdout_app.emit(
                         "stt-error",
                         SttErrorPayload {
                             code: "STT_WORKER_EXITED".to_string(),
                             title: "Engine STT lokal berhenti".to_string(),
-                            message: format!(
-                                "Worker faster-whisper berhenti mendadak. Pastikan paket faster-whisper terpasang dengan benar.{}",
-                                stderr_summary
-                            ),
+                            message: detail_msg,
                             model: None,
                         },
                     );
@@ -485,15 +607,13 @@ impl SttManager {
                 .clone()
         });
         let models_dir = self.resolve_models_dir(&app);
+        let log_path = self.resolve_stt_log_path(&app);
 
-        let worker_cmd = match resolve_worker_command(&app) {
-            Some(cmd) => cmd,
-            None => {
+        let worker_cmd = match resolve_worker_command(&app, &log_path) {
+            Ok(cmd) => cmd,
+            Err(err) => {
                 self.is_downloading.store(false, Ordering::SeqCst);
-                return Err(
-                    "Runtime faster-whisper lokal belum ditemukan untuk mengunduh model."
-                        .to_string(),
-                );
+                return Err(err);
             }
         };
 
@@ -600,12 +720,23 @@ impl SttManager {
 fn build_os_command(worker_cmd: &WorkerCommand, extra_args: &[&str]) -> Command {
     let mut cmd = match worker_cmd {
         WorkerCommand::Standalone(exe) => Command::new(exe),
-        WorkerCommand::Python { program, script } => {
+        WorkerCommand::Python {
+            program,
+            prefix_args,
+            script,
+        } => {
             let mut c = Command::new(program);
+            for arg in prefix_args {
+                c.arg(arg);
+            }
             c.arg("-u").arg(script);
             c
         }
     };
+
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1");
 
     for arg in extra_args {
         cmd.arg(arg);
@@ -617,7 +748,39 @@ fn build_os_command(worker_cmd: &WorkerCommand, extra_args: &[&str]) -> Command 
     cmd
 }
 
-fn resolve_worker_command(app: &AppHandle) -> Option<WorkerCommand> {
+fn probe_python_faster_whisper(program: &str, prefix_args: &[String]) -> Result<(), String> {
+    let mut probe = Command::new(program);
+    for arg in prefix_args {
+        probe.arg(arg);
+    }
+    probe
+        .arg("-c")
+        .arg("import numpy, faster_whisper; print('OK')")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+
+    #[cfg(target_os = "windows")]
+    probe.creation_flags(CREATE_NO_WINDOW);
+
+    match probe.output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let out = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !err.is_empty() {
+                err
+            } else if !out.is_empty() {
+                out
+            } else {
+                format!("exit code {:?}", output.status.code())
+            };
+            Err(detail)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn resolve_worker_command(app: &AppHandle, log_path: &PathBuf) -> Result<WorkerCommand, String> {
     // 1. Check bundled standalone binary next to executable
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
@@ -628,20 +791,19 @@ fn resolve_worker_command(app: &AppHandle) -> Option<WorkerCommand> {
             };
             let direct = exe_dir.join(bin_name);
             if direct.is_file() {
-                return Some(WorkerCommand::Standalone(direct));
+                return Ok(WorkerCommand::Standalone(direct));
             }
             let binaries_sub = exe_dir.join("binaries").join(bin_name);
             if binaries_sub.is_file() {
-                return Some(WorkerCommand::Standalone(binaries_sub));
+                return Ok(WorkerCommand::Standalone(binaries_sub));
             }
         }
     }
 
     // 2. Locate worker.py for development / local Python environment
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut script_candidates = vec![
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("stt-worker")
-            .join("worker.py"),
+        manifest_dir.join("stt-worker").join("worker.py"),
         PathBuf::from("stt-worker/worker.py"),
         PathBuf::from("src-tauri/stt-worker/worker.py"),
     ];
@@ -650,46 +812,88 @@ fn resolve_worker_command(app: &AppHandle) -> Option<WorkerCommand> {
         script_candidates.push(res_dir.join("stt-worker").join("worker.py"));
     }
 
-    let script = script_candidates.into_iter().find(|p| p.is_file())?;
+    let script = script_candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        "File worker.py tidak ditemukan di src-tauri/stt-worker/worker.py.".to_string()
+    })?;
 
-    // Check dedicated .venv inside stt-worker first
-    if let Some(worker_dir) = script.parent() {
-        let venv_python = if cfg!(target_os = "windows") {
-            worker_dir.join(".venv").join("Scripts").join("python.exe")
+    // 3. Build prioritized list of Python environments (worker .venv -> project root .venv -> active VIRTUAL_ENV/CONDA -> system)
+    let mut python_candidates: Vec<(String, Vec<String>)> = Vec::new();
+
+    let push_venv_dir = |list: &mut Vec<(String, Vec<String>)>, venv_dir: PathBuf| {
+        let py = if cfg!(target_os = "windows") {
+            venv_dir.join("Scripts").join("python.exe")
         } else {
-            worker_dir.join(".venv").join("bin").join("python")
+            venv_dir.join("bin").join("python")
         };
-        if venv_python.is_file() {
-            return Some(WorkerCommand::Python {
-                program: venv_python.to_string_lossy().to_string(),
-                script,
-            });
+        if py.is_file() {
+            list.push((py.to_string_lossy().to_string(), Vec::new()));
+        }
+    };
+
+    if let Some(worker_dir) = script.parent() {
+        push_venv_dir(&mut python_candidates, worker_dir.join(".venv"));
+        push_venv_dir(&mut python_candidates, worker_dir.join("venv"));
+    }
+
+    if let Some(project_root) = manifest_dir.parent() {
+        push_venv_dir(&mut python_candidates, project_root.join(".venv"));
+        push_venv_dir(&mut python_candidates, project_root.join("venv"));
+    }
+
+    if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
+        if !venv.trim().is_empty() {
+            push_venv_dir(&mut python_candidates, PathBuf::from(venv));
         }
     }
 
-    let python_candidates = if cfg!(target_os = "windows") {
-        vec!["python", "python3"]
-    } else {
-        vec!["python3", "python"]
-    };
-
-    for prog in python_candidates {
-        let mut probe = Command::new(prog);
-        probe.arg("--version").stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(target_os = "windows")]
-        probe.creation_flags(CREATE_NO_WINDOW);
-
-        if let Ok(status) = probe.status() {
-            if status.success() {
-                return Some(WorkerCommand::Python {
-                    program: prog.to_string(),
-                    script,
-                });
+    if let Ok(conda) = std::env::var("CONDA_PREFIX") {
+        if !conda.trim().is_empty() {
+            let conda_py = if cfg!(target_os = "windows") {
+                PathBuf::from(&conda).join("python.exe")
+            } else {
+                PathBuf::from(&conda).join("bin").join("python")
+            };
+            if conda_py.is_file() {
+                python_candidates.push((conda_py.to_string_lossy().to_string(), Vec::new()));
             }
         }
     }
 
-    None
+    if cfg!(target_os = "windows") {
+        python_candidates.push(("python".to_string(), Vec::new()));
+        python_candidates.push(("py".to_string(), vec!["-3".to_string()]));
+        python_candidates.push(("python3".to_string(), Vec::new()));
+    } else {
+        python_candidates.push(("python3".to_string(), Vec::new()));
+        python_candidates.push(("python".to_string(), Vec::new()));
+    }
+
+    let mut probe_errors: Vec<String> = Vec::new();
+    for (program, prefix_args) in python_candidates {
+        match probe_python_faster_whisper(&program, &prefix_args) {
+            Ok(()) => {
+                append_stt_log(
+                    log_path,
+                    &format!("Resolved faster-whisper Python: {} {:?}", program, prefix_args),
+                );
+                return Ok(WorkerCommand::Python {
+                    program,
+                    prefix_args,
+                    script,
+                });
+            }
+            Err(err) => {
+                probe_errors.push(format!("{} -> {}", program, err));
+            }
+        }
+    }
+
+    let full_err = format!(
+        "Runtime faster-whisper lokal tidak ditemukan pada Python mana pun ({}). Jalankan pip install -r src-tauri/stt-worker/requirements.txt pada venv yang aktif.",
+        probe_errors.join("; ")
+    );
+    append_stt_log(log_path, &full_err);
+    Err(full_err)
 }
 
 fn encode_f32_as_i16_base64(samples: &[f32]) -> String {
