@@ -405,6 +405,7 @@ impl SttManager {
         let stdout_stderr_tail = Arc::clone(&stderr_tail);
         let stdout_child_arc = Arc::clone(&child_arc);
         let stdout_log_path = log_path.clone();
+        let stdout_model_name = model_name.clone();
         let stdout_thread = thread::Builder::new()
             .name("sayra-stt-stdout".to_string())
             .spawn(move || {
@@ -528,7 +529,7 @@ impl SttManager {
                     let _ = handle.join();
                 }
 
-                if !stdout_stop.load(Ordering::SeqCst) && !saw_explicit_error {
+                if !stdout_stop.load(Ordering::SeqCst) {
                     let exit_info = if let Ok(mut guard) = stdout_child_arc.try_lock() {
                         if let Some(child) = guard.as_mut() {
                             match child.wait() {
@@ -553,22 +554,25 @@ impl SttManager {
                         .unwrap_or_default();
 
                     let detail_msg = format!(
-                        "Worker faster-whisper berhenti ({}).{} Log: {}",
+                        "Worker faster-whisper berhenti (model={}, device=cpu, compute_type=int8, {}).{} Log: {}",
+                        stdout_model_name,
                         exit_info,
                         stderr_summary,
                         stdout_log_path.to_string_lossy()
                     );
                     append_stt_log(&stdout_log_path, &detail_msg);
 
-                    let _ = stdout_app.emit(
-                        "stt-error",
-                        SttErrorPayload {
-                            code: "STT_WORKER_EXITED".to_string(),
-                            title: "Engine STT lokal berhenti".to_string(),
-                            message: detail_msg,
-                            model: None,
-                        },
-                    );
+                    if !saw_explicit_error {
+                        let _ = stdout_app.emit(
+                            "stt-error",
+                            SttErrorPayload {
+                                code: "STT_WORKER_EXITED".to_string(),
+                                title: "Engine STT lokal berhenti".to_string(),
+                                message: detail_msg,
+                                model: Some(stdout_model_name),
+                            },
+                        );
+                    }
                 }
             })
             .map_err(|e| format!("Gagal membuat thread pembaca STT: {}", e))?;
@@ -769,7 +773,9 @@ fn build_os_command(worker_cmd: &WorkerCommand, extra_args: &[&str]) -> Command 
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUNBUFFERED", "1")
         .env("SAYRA_STT_DEVICE", "cpu")
-        .env("SAYRA_STT_COMPUTE_TYPE", "int8");
+        .env("SAYRA_STT_COMPUTE_TYPE", "int8")
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env_remove("CT2_USE_CUDA");
 
     for arg in extra_args {
         cmd.arg(arg);

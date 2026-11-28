@@ -12,7 +12,6 @@ import base64
 import json
 import os
 import queue
-import subprocess
 import sys
 import threading
 import time
@@ -21,13 +20,8 @@ import uuid
 from typing import Any, Optional
 
 
-FORBIDDEN_BACKEND_PAIRS = {
-    ("cuda", "float32"),
-    ("cuda", "float16"),
-    ("cpu", "float16"),
-    ("cpu", "bfloat16"),
-    ("cpu", "int8_float16"),
-}
+LOCKED_DEVICE = "cpu"
+LOCKED_COMPUTE_TYPE = "int8"
 
 
 def configure_stdio_utf8() -> None:
@@ -93,131 +87,14 @@ def check_runtime_dependencies() -> tuple[bool, Optional[str]]:
     try:
         import numpy  # noqa: F401
     except Exception as exc:
-        return False, f"numpy tidak dapat dimuat ({exc})"
+        return False, f"numpy tidak dapat dimuat ({type(exc).__name__}: {exc})"
 
     try:
         import faster_whisper  # noqa: F401
     except Exception as exc:
-        return False, f"faster-whisper tidak dapat dimuat ({exc})"
+        return False, f"faster-whisper tidak dapat dimuat ({type(exc).__name__}: {exc})"
 
     return True, None
-
-
-def is_cuda_runtime_error(err_str: str) -> bool:
-    lower = err_str.lower()
-    return (
-        "cublas" in lower
-        or "cudnn" in lower
-        or "cudart" in lower
-        or "cuda" in lower
-        or "cannot be loaded" in lower
-        or "float16" in lower
-    )
-
-
-def probe_cuda_runtime_safely() -> tuple[bool, list[str], str]:
-    """
-    Only invoked if CUDA is explicitly requested.
-    Verifies CUDA device count AND forces an actual CUDA kernel/StorageView check
-    in an isolated subprocess so missing cublas64_12.dll / cudnn DLLs are caught
-    before touching WhisperModel.
-    """
-    probe_code = (
-        "import json, ctranslate2\n"
-        "cnt = ctranslate2.get_cuda_device_count()\n"
-        "if cnt <= 0:\n"
-        "    print(json.dumps({'ok': False, 'types': [], 'reason': 'count=0'}))\n"
-        "    raise SystemExit(0)\n"
-        "supported = set(ctranslate2.get_supported_compute_types('cuda'))\n"
-        "allowed = [ct for ct in ('int8_float16', 'int8') if ct in supported]\n"
-        "if not allowed:\n"
-        "    print(json.dumps({'ok': False, 'types': [], 'reason': 'no allowed compute_type'}))\n"
-        "    raise SystemExit(0)\n"
-        "arr = ctranslate2.StorageView.from_array(__import__('numpy').zeros((2, 2), dtype='float32')).to('cuda')\n"
-        "_ = arr.to('cpu')\n"
-        "print(json.dumps({'ok': True, 'types': allowed, 'reason': 'ok'}))\n"
-    )
-    try:
-        kwargs: dict[str, Any] = {
-            "capture_output": True,
-            "text": True,
-            "timeout": 5,
-        }
-        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-
-        proc = subprocess.run([sys.executable, "-c", probe_code], **kwargs)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()
-            return False, [], f"CUDA runtime probe exit {proc.returncode}: {err or 'native DLL error'}"
-
-        data = json.loads((proc.stdout or "").strip() or "{}")
-        if not data.get("ok"):
-            return False, [], f"CUDA tidak siap ({data.get('reason', 'unavailable')})"
-        types = [str(t) for t in data.get("types", [])]
-        return True, types, f"CUDA siap (types={types})"
-    except Exception as exc:
-        return False, [], f"CUDA probe gagal ({exc})"
-
-
-def build_backend_candidates(
-    preferred_device: str = "cpu",
-    preferred_compute_type: str = "int8",
-) -> tuple[list[tuple[str, str]], list[str]]:
-    """
-    Build deterministic backend candidates:
-    - Prioritizes ("cpu", "int8") by default without running hidden CUDA auto-detection.
-    - Never returns cuda/float32, cuda/float16, or cpu/float16.
-    - Never falls back to CUDA once CPU is selected.
-    """
-    candidates: list[tuple[str, str]] = []
-    notes: list[str] = []
-
-    req_device = (preferred_device or "cpu").strip().lower()
-    req_compute = (preferred_compute_type or "int8").strip().lower()
-
-    if req_device == "cuda":
-        cuda_ok, cuda_types, cuda_note = probe_cuda_runtime_safely()
-        notes.append(cuda_note)
-        log_diag(cuda_note)
-        if cuda_ok:
-            for ct in cuda_types:
-                if ("cuda", ct) not in FORBIDDEN_BACKEND_PAIRS:
-                    candidates.append(("cuda", ct))
-        else:
-            log_diag("CUDA tidak lengkap/tidak tersedia -> beralih ke CPU INT8")
-    else:
-        notes.append("Mode CPU INT8 dipilih secara eksplisit.")
-
-    # CPU candidates: strictly prioritize ("cpu", "int8") first, never float16
-    cpu_order = [req_compute] if req_device == "cpu" and req_compute in ("int8", "int8_float32", "float32") else []
-    for ct in ("int8", "int8_float32", "float32"):
-        if ct not in cpu_order:
-            cpu_order.append(ct)
-
-    try:
-        import ctranslate2  # type: ignore
-
-        supported_cpu = set(ctranslate2.get_supported_compute_types("cpu"))
-        for ct in cpu_order:
-            if ct in supported_cpu and ("cpu", ct) not in FORBIDDEN_BACKEND_PAIRS:
-                candidates.append(("cpu", ct))
-    except Exception as exc:
-        notes.append(f"Query compute_type CPU fallback ({exc}); menggunakan cpu/int8.")
-
-    if ("cpu", "int8") not in candidates:
-        candidates.append(("cpu", "int8"))
-
-    ordered: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for pair in candidates:
-        if pair in FORBIDDEN_BACKEND_PAIRS:
-            continue
-        if pair not in seen:
-            seen.add(pair)
-            ordered.append(pair)
-
-    return ordered, notes
 
 
 def is_model_missing_error(err_str: str) -> bool:
@@ -289,10 +166,11 @@ def download_model_explicitly(model_name: str, models_dir: str) -> int:
         )
         return 0
     except Exception as exc:
+        log_diag(f"Model download traceback:\n{traceback.format_exc()}")
         emit_error(
             "MODEL_DOWNLOAD_FAILED",
             "Gagal mengunduh model Whisper",
-            f"Unduhan model \"{model_name}\" gagal: {exc}. Periksa koneksi internet lalu coba lagi.",
+            f"Unduhan model \"{model_name}\" gagal ({type(exc).__name__}: {exc}). Periksa koneksi internet lalu coba lagi.",
             model=model_name,
         )
         return 1
@@ -304,22 +182,16 @@ class StreamingSttSession:
         model_name: str,
         language: str,
         models_dir: str,
-        preferred_device: str = "cpu",
-        preferred_compute_type: str = "int8",
     ) -> None:
         self.model_name = model_name
         self.language = language or "id"
         self.models_dir = models_dir
-        self.preferred_device = (preferred_device or "cpu").strip().lower()
-        self.preferred_compute_type = (preferred_compute_type or "int8").strip().lower()
+        self.device: str = LOCKED_DEVICE
+        self.compute_type: str = LOCKED_COMPUTE_TYPE
         self.sample_rate = 16000
         self.audio_queue: queue.Queue[Optional[Any]] = queue.Queue(maxsize=256)
         self.stop_event = threading.Event()
         self.model: Any = None
-        self.loaded_model_ref: str = model_name
-        self.loaded_download_root: Optional[str] = None
-        self.device: str = "cpu"
-        self.compute_type: str = "int8"
 
     def _resolve_model_sources(self) -> list[tuple[str, Optional[str]]]:
         """
@@ -336,26 +208,16 @@ class StreamingSttSession:
         sources.append((self.model_name, None))
         return sources
 
-    def _instantiate_whisper_model(
-        self,
-        model_ref: str,
-        download_root: Optional[str],
-        device: str,
-        compute_type: str,
-    ) -> Any:
+    def create_model(self, model_ref: str, download_root: Optional[str]) -> Any:
         from faster_whisper import WhisperModel  # type: ignore
 
-        if (device, compute_type) in FORBIDDEN_BACKEND_PAIRS:
-            raise ValueError(f"Kombinasi backend terlarang ditolak: {device}/{compute_type}")
-
-        # Explicit logging right before WhisperModel creation
-        log_diag(f"STT device: {device}")
-        log_diag(f"STT compute_type: {compute_type}")
+        log_diag(f"STT device: {self.device}")
+        log_diag(f"STT compute_type: {self.compute_type}")
         log_diag(f"STT model: {self.model_name}")
 
         kwargs: dict[str, Any] = {
-            "device": device,
-            "compute_type": compute_type,
+            "device": LOCKED_DEVICE,
+            "compute_type": LOCKED_COMPUTE_TYPE,
             "local_files_only": True,
         }
         if download_root is not None:
@@ -375,127 +237,84 @@ class StreamingSttSession:
             return False
 
         os.makedirs(self.models_dir, exist_ok=True)
-        candidates, probe_notes = build_backend_candidates(
-            self.preferred_device,
-            self.preferred_compute_type,
-        )
         model_sources = self._resolve_model_sources()
-        attempt_failures: list[str] = list(probe_notes)
 
-        log_diag(f"STT backend candidates: {candidates}")
-
-        saw_backend_failure = False
-
-        for device, compute_type in candidates:
-            emit_status(
-                "loading_model",
-                f"Memuat model lokal Whisper \"{self.model_name}\" ({device.upper()} · {compute_type})...",
-                model=self.model_name,
-                device=device,
-                compute_type=compute_type,
-            )
-
-            missing_across_sources = True
-            last_backend_exc: Optional[Exception] = None
-
-            for model_ref, download_root in model_sources:
-                try:
-                    self.model = self._instantiate_whisper_model(
-                        model_ref=model_ref,
-                        download_root=download_root,
-                        device=device,
-                        compute_type=compute_type,
-                    )
-                    self.loaded_model_ref = model_ref
-                    self.loaded_download_root = download_root
-                    self.device = device
-                    self.compute_type = compute_type
-
-                    log_diag("STT model loaded successfully")
-                    log_diag(
-                        f"Loaded source={model_ref} root={download_root} device={device} compute_type={compute_type}"
-                    )
-
-                    backend_tag = f"{device.upper()} · {compute_type}"
-                    emit_status(
-                        "ready",
-                        f"STT siap ({self.model_name} · {backend_tag})",
-                        model=self.model_name,
-                        device=device,
-                        compute_type=compute_type,
-                    )
-                    emit_status(
-                        "listening",
-                        f"Mendengarkan ({self.language}) · {self.model_name} · {backend_tag}",
-                        model=self.model_name,
-                        device=device,
-                        compute_type=compute_type,
-                    )
-                    return True
-                except Exception as exc:
-                    err_str = str(exc).lower()
-                    if is_model_missing_error(err_str):
-                        continue
-                    missing_across_sources = False
-                    last_backend_exc = exc
-                    log_diag(f"WhisperModel load failed ({device}/{compute_type}): {exc}")
-                    break
-
-            if missing_across_sources and not saw_backend_failure:
-                emit_error(
-                    "MODEL_NOT_FOUND",
-                    f"Model Whisper \"{self.model_name}\" belum tersedia",
-                    f"Model lokal \"{self.model_name}\" belum ditemukan di \"{self.models_dir}\" maupun cache HuggingFace lokal. Klik Unduh Model Lokal untuk mengunduhnya dengan tampilan progres.",
-                    model=self.model_name,
-                )
-                return False
-
-            if last_backend_exc is not None:
-                saw_backend_failure = True
-                msg = f"{device}/{compute_type}: {last_backend_exc}"
-                attempt_failures.append(msg)
-
-        emit_error(
-            "STT_LOAD_FAILED",
-            "Gagal memuat model STT lokal",
-            f"Model \"{self.model_name}\" gagal dimuat pada semua backend yang dicoba ({'; '.join(attempt_failures)}).",
-            model=self.model_name,
-        )
-        return False
-
-    def fallback_to_cpu_int8(self, reason: str) -> bool:
-        """Emergency runtime fallback if a non-CPU backend fails mid-inference."""
-        log_diag(f"Runtime fallback ke CPU INT8 dipicu karena: {reason}")
         emit_status(
             "loading_model",
-            f"Mengalihkan STT lokal \"{self.model_name}\" ke CPU · int8...",
+            f"Memuat model lokal Whisper \"{self.model_name}\" (CPU · int8)...",
             model=self.model_name,
-            device="cpu",
-            compute_type="int8",
+            device=LOCKED_DEVICE,
+            compute_type=LOCKED_COMPUTE_TYPE,
         )
-        try:
-            self.model = self._instantiate_whisper_model(
-                model_ref=self.loaded_model_ref,
-                download_root=self.loaded_download_root,
-                device="cpu",
-                compute_type="int8",
-            )
-            self.device = "cpu"
-            self.compute_type = "int8"
-            log_diag("STT model loaded successfully")
-            return True
-        except Exception as exc:
-            log_diag(f"CPU INT8 fallback load gagal: {traceback.format_exc()}")
+
+        last_exc: Optional[Exception] = None
+        last_trace: str = ""
+        missing_across_sources = True
+
+        for model_ref, download_root in model_sources:
+            try:
+                self.model = self.create_model(
+                    model_ref=model_ref,
+                    download_root=download_root,
+                )
+                self.device = LOCKED_DEVICE
+                self.compute_type = LOCKED_COMPUTE_TYPE
+
+                log_diag("STT model loaded successfully")
+                log_diag(
+                    f"Loaded source={model_ref} root={download_root} device={self.device} compute_type={self.compute_type}"
+                )
+
+                emit_status(
+                    "ready",
+                    f"STT siap ({self.model_name} · CPU · int8)",
+                    model=self.model_name,
+                    device=self.device,
+                    compute_type=self.compute_type,
+                )
+                emit_status(
+                    "listening",
+                    f"Mendengarkan ({self.language}) · {self.model_name} · CPU · int8",
+                    model=self.model_name,
+                    device=self.device,
+                    compute_type=self.compute_type,
+                )
+                return True
+            except Exception as exc:
+                err_str = str(exc).lower()
+                if is_model_missing_error(err_str):
+                    continue
+                missing_across_sources = False
+                last_exc = exc
+                last_trace = traceback.format_exc()
+                log_diag(
+                    f"WhisperModel creation failed (device={self.device}, compute_type={self.compute_type}, model={self.model_name}): {type(exc).__name__}: {exc}\n{last_trace}"
+                )
+                break
+
+        if missing_across_sources:
             emit_error(
-                "STT_LOAD_FAILED",
-                "Gagal beralih ke CPU INT8",
-                f"Fallback CPU INT8 gagal setelah error ({reason}): {exc}",
+                "MODEL_NOT_FOUND",
+                f"Model Whisper \"{self.model_name}\" belum tersedia",
+                f"Model lokal \"{self.model_name}\" belum ditemukan di \"{self.models_dir}\" maupun cache HuggingFace lokal. Klik Unduh Model Lokal untuk mengunduhnya dengan tampilan progres.",
                 model=self.model_name,
             )
             return False
 
-    def transcribe_buffer(self, audio: Any, is_final: bool) -> str:
-        beam_size = 2 if is_final else 1
+        exc_detail = (
+            f"{type(last_exc).__name__}: {last_exc}"
+            if last_exc is not None
+            else "Kesalahan tidak diketahui"
+        )
+        emit_error(
+            "STT_LOAD_FAILED",
+            "Gagal memuat model STT lokal",
+            f"Gagal membuat WhisperModel (model={self.model_name}, device={self.device}, compute_type={self.compute_type}): {exc_detail}",
+            model=self.model_name,
+        )
+        return False
+
+    def _run_transcribe(self, audio: Any, beam_size: int) -> str:
         segments, _info = self.model.transcribe(
             audio,
             language=self.language,
@@ -513,19 +332,17 @@ class StreamingSttSession:
         parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
         return " ".join(parts).strip()
 
-    def transcribe_with_guard(self, audio: Any, is_final: bool) -> str:
-        """
-        Shared inference path for BOTH partial and final transcription.
-        Uses the exact same self.model (CPU INT8), and recovers to CPU INT8
-        if any non-CPU runtime DLL error ever surfaces during transcribe().
-        """
-        try:
-            return self.transcribe_buffer(audio, is_final=is_final)
-        except Exception as exc:
-            if self.device != "cpu" and is_cuda_runtime_error(str(exc)):
-                if self.fallback_to_cpu_int8(str(exc)):
-                    return self.transcribe_buffer(audio, is_final=is_final)
-            raise
+    def transcribe_partial(self, audio: Any) -> str:
+        self.device = LOCKED_DEVICE
+        self.compute_type = LOCKED_COMPUTE_TYPE
+        log_diag(f"PARTIAL STT device={self.device} compute_type={self.compute_type}")
+        return self._run_transcribe(audio, beam_size=1)
+
+    def transcribe_final(self, audio: Any) -> str:
+        self.device = LOCKED_DEVICE
+        self.compute_type = LOCKED_COMPUTE_TYPE
+        log_diag(f"FINAL STT device={self.device} compute_type={self.compute_type}")
+        return self._run_transcribe(audio, beam_size=2)
 
     def run_inference_loop(self) -> None:
         import numpy as np
@@ -588,7 +405,7 @@ class StreamingSttSession:
                     )
                     audio_arr = np.concatenate(speech_chunks)
                     try:
-                        text = self.transcribe_with_guard(audio_arr, is_final=True)
+                        text = self.transcribe_final(audio_arr)
                         if text:
                             emit(
                                 {
@@ -605,7 +422,7 @@ class StreamingSttSession:
                         emit_error(
                             "STT_INFERENCE_FAILED",
                             "Gagal mentranskripsi audio",
-                            f"Terjadi kesalahan saat inferensi faster-whisper ({self.device}/{self.compute_type}): {exc}",
+                            f"Terjadi kesalahan saat inferensi final ({self.device}/{self.compute_type}, model={self.model_name}): {type(exc).__name__}: {exc}",
                             model=self.model_name,
                         )
                         break
@@ -617,7 +434,7 @@ class StreamingSttSession:
                 last_partial_text = ""
                 emit_status(
                     "listening",
-                    f"Mendengarkan ({self.language}) · {self.model_name} · {self.device.upper()} · {self.compute_type}",
+                    f"Mendengarkan ({self.language}) · {self.model_name} · CPU · int8",
                     model=self.model_name,
                     device=self.device,
                     compute_type=self.compute_type,
@@ -636,7 +453,7 @@ class StreamingSttSession:
                 )
                 audio_arr = np.concatenate(speech_chunks)
                 try:
-                    text = self.transcribe_with_guard(audio_arr, is_final=False)
+                    text = self.transcribe_partial(audio_arr)
                     if text and text != last_partial_text:
                         last_partial_text = text
                         emit(
@@ -654,7 +471,7 @@ class StreamingSttSession:
                     emit_error(
                         "STT_INFERENCE_FAILED",
                         "Gagal mentranskripsi audio",
-                        f"Terjadi kesalahan saat inferensi parsial ({self.device}/{self.compute_type}): {exc}",
+                        f"Terjadi kesalahan saat inferensi parsial ({self.device}/{self.compute_type}, model={self.model_name}): {type(exc).__name__}: {exc}",
                         model=self.model_name,
                     )
                     break
@@ -663,7 +480,7 @@ class StreamingSttSession:
         if in_speech and speech_samples >= int(0.4 * self.sample_rate) and self.model is not None:
             audio_arr = np.concatenate(speech_chunks)
             try:
-                text = self.transcribe_with_guard(audio_arr, is_final=True)
+                text = self.transcribe_final(audio_arr)
                 if text:
                     emit(
                         {
@@ -679,11 +496,8 @@ class StreamingSttSession:
                 pass
 
 
-def run_worker_stdio(
-    default_device: str = "cpu",
-    default_compute_type: str = "int8",
-) -> int:
-    log_diag(f"STT worker started (python={sys.executable})")
+def run_worker_stdio() -> int:
+    log_diag(f"STT worker started (python={sys.executable}, device={LOCKED_DEVICE}, compute_type={LOCKED_COMPUTE_TYPE})")
     session: Optional[StreamingSttSession] = None
     worker_thread: Optional[threading.Thread] = None
 
@@ -693,7 +507,7 @@ def run_worker_stdio(
         emit_error(
             "STT_RUNTIME_MISSING",
             "Dependensi Python STT tidak lengkap",
-            f"Gagal mengimpor numpy ({exc}) pada interpreter {sys.executable}.",
+            f"Gagal mengimpor numpy ({type(exc).__name__}: {exc}) pada interpreter {sys.executable}.",
         )
         return 1
 
@@ -714,27 +528,17 @@ def run_worker_stdio(
                 model_name = str(cmd.get("model") or "base")
                 language = str(cmd.get("language") or "id")
                 models_dir = str(cmd.get("modelsDir") or "./models")
-                req_device = str(
-                    cmd.get("device")
-                    or os.environ.get("SAYRA_STT_DEVICE")
-                    or default_device
-                    or "cpu"
-                ).strip().lower()
-                if req_device == "auto":
-                    req_device = "cpu"
-                req_compute = str(
-                    cmd.get("computeType")
-                    or os.environ.get("SAYRA_STT_COMPUTE_TYPE")
-                    or default_compute_type
-                    or "int8"
-                ).strip().lower()
+                requested_dev = str(cmd.get("device") or LOCKED_DEVICE).strip().lower()
+                requested_ct = str(cmd.get("computeType") or LOCKED_COMPUTE_TYPE).strip().lower()
+                if requested_dev != LOCKED_DEVICE or requested_ct != LOCKED_COMPUTE_TYPE:
+                    log_diag(
+                        f"Ignoring non-CPU-INT8 request ({requested_dev}/{requested_ct}); enforcing device={LOCKED_DEVICE} compute_type={LOCKED_COMPUTE_TYPE}"
+                    )
 
                 session = StreamingSttSession(
                     model_name=model_name,
                     language=language,
                     models_dir=models_dir,
-                    preferred_device=req_device,
-                    preferred_compute_type=req_compute,
                 )
                 if not session.load_model_local_only():
                     return 1
@@ -767,7 +571,7 @@ def run_worker_stdio(
                 session.language = new_lang
                 emit_status(
                     "listening",
-                    f"Mendengarkan ({new_lang}) · {session.model_name} · {session.device.upper()} · {session.compute_type}",
+                    f"Mendengarkan ({new_lang}) · {session.model_name} · CPU · int8",
                     model=session.model_name,
                     device=session.device,
                     compute_type=session.compute_type,
@@ -789,7 +593,7 @@ def run_worker_stdio(
         emit_error(
             "STT_WORKER_EXITED",
             "Worker faster-whisper mengalami error tak terduga",
-            f"Exception di worker STT: {exc}",
+            f"Exception di worker STT: {type(exc).__name__}: {exc}",
             model=session.model_name if session else None,
         )
         return 1
@@ -809,17 +613,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Sayra faster-whisper local worker")
     parser.add_argument("--download-model", type=str, default="")
     parser.add_argument("--models-dir", type=str, default="./models")
-    parser.add_argument("--device", type=str, default="cpu")
-    parser.add_argument("--compute-type", type=str, default="int8")
+    parser.add_argument("--device", type=str, default=LOCKED_DEVICE)
+    parser.add_argument("--compute-type", type=str, default=LOCKED_COMPUTE_TYPE)
     args = parser.parse_args()
 
     if args.download_model:
         return download_model_explicitly(args.download_model, args.models_dir)
 
-    return run_worker_stdio(
-        default_device=args.device,
-        default_compute_type=args.compute_type,
-    )
+    if args.device.strip().lower() != LOCKED_DEVICE or args.compute_type.strip().lower() != LOCKED_COMPUTE_TYPE:
+        log_diag(
+            f"CLI override ({args.device}/{args.compute_type}) ignored; enforcing device={LOCKED_DEVICE} compute_type={LOCKED_COMPUTE_TYPE}"
+        )
+
+    return run_worker_stdio()
 
 
 if __name__ == "__main__":
