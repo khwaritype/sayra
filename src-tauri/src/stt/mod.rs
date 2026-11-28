@@ -32,12 +32,26 @@ pub struct SttStatusPayload {
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct SttLatencyMetrics {
+    pub audio_capture_ms: u64,
+    pub buffer_wait_ms: u64,
+    pub partial_queue_wait_ms: u64,
+    pub whisper_inference_ms: u64,
+    pub worker_total_ms: u64,
+    pub worker_emit_at_ms: u64,
+    pub audio_window_ms: u64,
+    pub rust_emitted_at_ms: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct SttTranscriptPayload {
     pub segment_id: String,
     pub text: String,
     pub is_final: bool,
     pub language: String,
     pub timestamp_ms: u64,
+    pub metrics: Option<SttLatencyMetrics>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -79,6 +93,7 @@ enum WorkerEvent {
         language: String,
         #[serde(rename = "timestampMs")]
         timestamp_ms: u64,
+        metrics: Option<SttLatencyMetrics>,
     },
     #[serde(rename = "error")]
     Error {
@@ -351,6 +366,7 @@ impl SttManager {
             .ok_or_else(|| "Gagal membuka kanal komunikasi stdout STT worker.".to_string())?;
         let stderr = child.stderr.take();
 
+        let tuning = config::default_realtime_tuning();
         let init_payload = serde_json::json!({
             "type": "init",
             "model": model_name,
@@ -358,6 +374,13 @@ impl SttManager {
             "device": target_device,
             "computeType": target_compute_type,
             "modelsDir": models_dir.to_string_lossy().to_string(),
+            "realtimeTuning": {
+                "partialIntervalMs": tuning.partial_interval_ms,
+                "minInferenceAudioMs": tuning.min_inference_audio_ms,
+                "silenceDurationMs": tuning.silence_duration_ms,
+                "maxPartialWindowMs": tuning.max_partial_window_ms,
+                "maxUtteranceMs": tuning.max_utterance_ms,
+            },
         });
         writeln!(stdin, "{}", init_payload)
             .and_then(|_| stdin.flush())
@@ -452,7 +475,15 @@ impl SttManager {
                                 is_final,
                                 language,
                                 timestamp_ms,
+                                mut metrics,
                             } => {
+                                let rust_now_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                if let Some(ref mut m) = metrics {
+                                    m.rust_emitted_at_ms = Some(rust_now_ms);
+                                }
                                 let _ = stdout_app.emit(
                                     "stt-transcript",
                                     SttTranscriptPayload {
@@ -461,6 +492,7 @@ impl SttManager {
                                         is_final,
                                         language,
                                         timestamp_ms,
+                                        metrics,
                                     },
                                 );
                             }
@@ -584,16 +616,24 @@ impl SttManager {
             .name("sayra-stt-pcm-pipe".to_string())
             .spawn(move || {
                 while !pcm_stop.load(Ordering::SeqCst) {
-                    match pcm_rx.recv_timeout(std::time::Duration::from_millis(120)) {
+                    match pcm_rx.recv_timeout(std::time::Duration::from_millis(50)) {
                         Ok(samples) => {
                             if samples.is_empty() {
                                 continue;
                             }
+                            let rust_sent_at_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            let audio_capture_ms =
+                                ((samples.len() as u64).saturating_mul(1000) / 16000).max(1);
                             let b64 = encode_f32_as_i16_base64(&samples);
                             let payload = serde_json::json!({
                                 "type": "audio",
                                 "pcmB64": b64,
-                                "sampleRate": 16000
+                                "sampleRate": 16000,
+                                "audioCaptureMs": audio_capture_ms,
+                                "rustSentAtMs": rust_sent_at_ms
                             });
 
                             let write_ok = if let Ok(mut guard) = pcm_stdin.lock() {

@@ -65,12 +65,24 @@ export interface SttStatusPayload {
   computeType?: string | null;
 }
 
+export interface SttLatencyMetrics {
+  audioCaptureMs: number;
+  bufferWaitMs: number;
+  partialQueueWaitMs: number;
+  whisperInferenceMs: number;
+  workerTotalMs: number;
+  workerEmitAtMs: number;
+  audioWindowMs: number;
+  rustEmittedAtMs?: number | null;
+}
+
 export interface SttTranscriptPayload {
   segmentId: string;
   text: string;
   isFinal: boolean;
   language: string;
   timestampMs: number;
+  metrics?: SttLatencyMetrics | null;
 }
 
 export interface SttDownloadProgressPayload {
@@ -87,6 +99,15 @@ export interface SttModelOption {
   isInstalled: boolean;
 }
 
+export interface RealtimeSttConfig {
+  pcmChunkMs: number;
+  partialIntervalMs: number;
+  minInferenceAudioMs: number;
+  silenceDurationMs: number;
+  maxPartialWindowMs: number;
+  maxUtteranceMs: number;
+}
+
 export interface SttConfig {
   engine: string;
   activeModel: string;
@@ -94,6 +115,7 @@ export interface SttConfig {
   preferredDevice?: string;
   cpuComputeType?: string;
   modelsDir: string;
+  realtimeTuning?: RealtimeSttConfig;
   availableModels: SttModelOption[];
 }
 

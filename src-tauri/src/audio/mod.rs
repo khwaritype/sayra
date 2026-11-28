@@ -84,7 +84,7 @@ impl AudioCaptureState {
     }
 }
 
-/// Converts multi-channel interleaved PCM frames to mono 16kHz f32 chunks (~100ms = 1600 samples)
+/// Converts multi-channel interleaved PCM frames to mono 16kHz f32 chunks (~50ms = 800 samples)
 /// and forwards them non-blockingly to the decoupled STT channel.
 struct Pcm16kConverter {
     channels: usize,
@@ -104,7 +104,7 @@ impl Pcm16kConverter {
             phase: 0.0,
             prev_sample: 0.0,
             has_prev: false,
-            pending_16k: Vec::with_capacity(2048),
+            pending_16k: Vec::with_capacity(1024),
             tx,
         }
     }
@@ -131,9 +131,9 @@ impl Pcm16kConverter {
             self.prev_sample = sample;
         }
 
-        if self.pending_16k.len() >= 1600 {
+        if self.pending_16k.len() >= 800 {
             if let Some(tx) = &self.tx {
-                let chunk = std::mem::replace(&mut self.pending_16k, Vec::with_capacity(2048));
+                let chunk = std::mem::replace(&mut self.pending_16k, Vec::with_capacity(1024));
                 let _ = tx.try_send(chunk);
             } else {
                 self.pending_16k.clear();

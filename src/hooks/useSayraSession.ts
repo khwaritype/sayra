@@ -289,6 +289,26 @@ export function useSayraSession() {
     } else {
       setPartialSubtitle(line);
     }
+
+    const metrics = payload.metrics;
+    if (metrics && typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        const uiPaintAtMs = Date.now();
+        const uiUpdateMs = Math.max(0, uiPaintAtMs - metrics.workerEmitAtMs);
+        const totalLatencyMs = metrics.workerTotalMs + uiUpdateMs;
+        const kind = payload.isFinal ? 'final' : 'partial';
+        console.info(
+          `STT ${kind} latency: ${totalLatencyMs} ms ` +
+            `(audio_capture_ms=${metrics.audioCaptureMs}, ` +
+            `buffer_wait_ms=${metrics.bufferWaitMs}, ` +
+            `partial_queue_wait_ms=${metrics.partialQueueWaitMs}, ` +
+            `whisper_inference_ms=${metrics.whisperInferenceMs}, ` +
+            `ui_update_ms=${uiUpdateMs}, ` +
+            `total_latency_ms=${totalLatencyMs}, ` +
+            `audio_window_ms=${metrics.audioWindowMs})`,
+        );
+      });
+    }
   }, []);
 
   const handleSttError = useCallback(

@@ -13,6 +13,17 @@ pub struct SttModelOption {
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct RealtimeSttConfig {
+    pub pcm_chunk_ms: u32,
+    pub partial_interval_ms: u32,
+    pub min_inference_audio_ms: u32,
+    pub silence_duration_ms: u32,
+    pub max_partial_window_ms: u32,
+    pub max_utterance_ms: u32,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct SttConfig {
     pub engine: String,
     pub active_model: String,
@@ -20,7 +31,19 @@ pub struct SttConfig {
     pub preferred_device: String,
     pub cpu_compute_type: String,
     pub models_dir: String,
+    pub realtime_tuning: RealtimeSttConfig,
     pub available_models: Vec<SttModelOption>,
+}
+
+pub fn default_realtime_tuning() -> RealtimeSttConfig {
+    RealtimeSttConfig {
+        pcm_chunk_ms: 50,
+        partial_interval_ms: 300,
+        min_inference_audio_ms: 350,
+        silence_duration_ms: 500,
+        max_partial_window_ms: 3500,
+        max_utterance_ms: 8000,
+    }
 }
 
 fn default_hf_hub_dir() -> Option<PathBuf> {
@@ -113,6 +136,7 @@ pub fn build_stt_config(
         preferred_device: "cpu".to_string(),
         cpu_compute_type: "int8".to_string(),
         models_dir: models_dir.to_string_lossy().to_string(),
+        realtime_tuning: default_realtime_tuning(),
         available_models,
     }
 }

@@ -47,8 +47,8 @@ fn start_session(
     microphone_id: String,
     language: String,
 ) -> Result<BridgeSessionResult, String> {
-    // Bounded channel decoupling Phase 2 audio capture from Phase 3 local STT
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(64);
+    // Bounded channel decoupling Phase 2 audio capture from Phase 3 local STT (50ms chunks)
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(128);
 
     let capture_result = audio::start_capture(
         app.clone(),

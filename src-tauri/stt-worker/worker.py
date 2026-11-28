@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
+from dataclasses import dataclass
 import json
 import os
-import queue
 import sys
 import threading
 import time
@@ -22,6 +23,10 @@ from typing import Any, Optional
 
 LOCKED_DEVICE = "cpu"
 LOCKED_COMPUTE_TYPE = "int8"
+
+
+def now_epoch_ms() -> int:
+    return int(time.time() * 1000)
 
 
 def configure_stdio_utf8() -> None:
@@ -176,21 +181,99 @@ def download_model_explicitly(model_name: str, models_dir: str) -> int:
         return 1
 
 
+@dataclass
+class RealtimeTuning:
+    partial_interval_ms: int = 300
+    min_inference_audio_ms: int = 350
+    silence_duration_ms: int = 500
+    max_partial_window_ms: int = 3500
+    max_utterance_ms: int = 8000
+    rms_threshold: float = 0.012
+
+    @classmethod
+    def from_init(cls, raw: Optional[dict[str, Any]]) -> "RealtimeTuning":
+        raw = raw or {}
+
+        def pick_int(key: str, env_key: str, default: int, lo: int, hi: int) -> int:
+            val = raw.get(key)
+            if val is None and env_key in os.environ:
+                val = os.environ.get(env_key)
+            try:
+                parsed = int(val) if val is not None else default
+            except (TypeError, ValueError):
+                parsed = default
+            return max(lo, min(hi, parsed))
+
+        return cls(
+            partial_interval_ms=pick_int(
+                "partialIntervalMs", "SAYRA_STT_PARTIAL_INTERVAL_MS", 300, 150, 2000
+            ),
+            min_inference_audio_ms=pick_int(
+                "minInferenceAudioMs", "SAYRA_STT_MIN_INFERENCE_MS", 350, 200, 2000
+            ),
+            silence_duration_ms=pick_int(
+                "silenceDurationMs", "SAYRA_STT_SILENCE_MS", 500, 250, 2500
+            ),
+            max_partial_window_ms=pick_int(
+                "maxPartialWindowMs", "SAYRA_STT_MAX_PARTIAL_WINDOW_MS", 3500, 1500, 8000
+            ),
+            max_utterance_ms=pick_int(
+                "maxUtteranceMs", "SAYRA_STT_MAX_UTTERANCE_MS", 8000, 4000, 15000
+            ),
+        )
+
+
+@dataclass
+class PartialTrigger:
+    segment_id: str
+    audio_capture_ms: int
+    rust_sent_at_ms: int
+    trigger_at_ms: int
+
+
+@dataclass
+class FinalJob:
+    segment_id: str
+    audio: Any
+    audio_capture_ms: int
+    rust_sent_at_ms: int
+    trigger_at_ms: int
+
+
 class StreamingSttSession:
     def __init__(
         self,
         model_name: str,
         language: str,
         models_dir: str,
+        tuning: Optional[RealtimeTuning] = None,
     ) -> None:
         self.model_name = model_name
         self.language = language or "id"
         self.models_dir = models_dir
+        self.tuning = tuning or RealtimeTuning()
         self.device: str = LOCKED_DEVICE
         self.compute_type: str = LOCKED_COMPUTE_TYPE
         self.sample_rate = 16000
-        self.audio_queue: queue.Queue[Optional[Any]] = queue.Queue(maxsize=256)
+
+        # Non-blocking decoupled audio buffer + coalescing inference state
+        self.buffer_lock = threading.Lock()
+        self.wake_event = threading.Event()
         self.stop_event = threading.Event()
+
+        self.pre_roll: deque[Any] = deque(maxlen=3)  # ~150ms pre-roll @ 50ms chunks
+        self.speech_chunks: list[Any] = []
+        self.speech_samples: int = 0
+        self.silence_samples: int = 0
+        self.in_speech: bool = False
+        self.segment_id: str = uuid.uuid4().hex[:10]
+        self.last_partial_scheduled_mono: float = 0.0
+        self.newest_audio_capture_ms: int = 50
+        self.newest_rust_sent_at_ms: int = 0
+        self.partial_trigger: Optional[PartialTrigger] = None
+        self.final_queue: deque[FinalJob] = deque(maxlen=8)
+        self.finalized_segments: set[str] = set()
+        self.last_partial_text: str = ""
         self.model: Any = None
 
     def _resolve_model_sources(self) -> list[tuple[str, Optional[str]]]:
@@ -214,6 +297,14 @@ class StreamingSttSession:
         log_diag(f"STT device: {self.device}")
         log_diag(f"STT compute_type: {self.compute_type}")
         log_diag(f"STT model: {self.model_name}")
+        log_diag(
+            "STT realtime tuning: "
+            f"partial_interval_ms={self.tuning.partial_interval_ms}, "
+            f"min_inference_audio_ms={self.tuning.min_inference_audio_ms}, "
+            f"silence_duration_ms={self.tuning.silence_duration_ms}, "
+            f"max_partial_window_ms={self.tuning.max_partial_window_ms}, "
+            f"max_utterance_ms={self.tuning.max_utterance_ms}"
+        )
 
         kwargs: dict[str, Any] = {
             "device": LOCKED_DEVICE,
@@ -314,21 +405,110 @@ class StreamingSttSession:
         )
         return False
 
-    def _run_transcribe(self, audio: Any, beam_size: int) -> str:
-        segments, _info = self.model.transcribe(
-            audio,
-            language=self.language,
-            beam_size=beam_size,
-            best_of=1,
-            temperature=0.0,
-            vad_filter=True,
-            vad_parameters={
-                "min_silence_duration_ms": 350,
-                "speech_pad_ms": 150,
-            },
-            condition_on_previous_text=False,
-            without_timestamps=True,
-        )
+    def on_audio_chunk(
+        self,
+        pcm_f32: Any,
+        audio_capture_ms: int,
+        rust_sent_at_ms: int,
+    ) -> None:
+        """
+        Called immediately from stdin reader thread; never blocks on Whisper.
+        Maintains utterance speech/silence state and coalesces partial triggers.
+        """
+        import numpy as np
+
+        if pcm_f32.size == 0:
+            return
+
+        rms = float(np.sqrt(np.mean(np.square(pcm_f32))))
+        min_partial_samples = int((self.tuning.min_inference_audio_ms / 1000.0) * self.sample_rate)
+        min_final_samples = int(0.25 * self.sample_rate)
+        silence_finalize_samples = int((self.tuning.silence_duration_ms / 1000.0) * self.sample_rate)
+        max_utterance_samples = int((self.tuning.max_utterance_ms / 1000.0) * self.sample_rate)
+        partial_interval_s = self.tuning.partial_interval_ms / 1000.0
+
+        now_mono = time.monotonic()
+        now_ms = now_epoch_ms()
+        effective_rust_sent_ms = rust_sent_at_ms if rust_sent_at_ms > 0 else now_ms
+
+        with self.buffer_lock:
+            if rms >= self.tuning.rms_threshold:
+                if not self.in_speech:
+                    self.in_speech = True
+                    self.segment_id = uuid.uuid4().hex[:10]
+                    self.speech_chunks = list(self.pre_roll)
+                    self.speech_samples = sum(c.size for c in self.speech_chunks)
+                    self.last_partial_scheduled_mono = 0.0
+                    self.last_partial_text = ""
+                self.silence_samples = 0
+                self.speech_chunks.append(pcm_f32)
+                self.speech_samples += pcm_f32.size
+                self.newest_audio_capture_ms = max(1, audio_capture_ms)
+                self.newest_rust_sent_at_ms = effective_rust_sent_ms
+            elif self.in_speech:
+                self.speech_chunks.append(pcm_f32)
+                self.speech_samples += pcm_f32.size
+                self.silence_samples += pcm_f32.size
+            else:
+                self.pre_roll.append(pcm_f32)
+                return
+
+            should_finalize = (
+                self.silence_samples >= silence_finalize_samples
+                or self.speech_samples >= max_utterance_samples
+            )
+
+            if should_finalize:
+                if self.speech_samples >= min_final_samples and self.speech_chunks:
+                    final_audio = np.concatenate(self.speech_chunks)
+                    self.final_queue.append(
+                        FinalJob(
+                            segment_id=self.segment_id,
+                            audio=final_audio,
+                            audio_capture_ms=self.newest_audio_capture_ms,
+                            rust_sent_at_ms=self.newest_rust_sent_at_ms or effective_rust_sent_ms,
+                            trigger_at_ms=now_ms,
+                        )
+                    )
+                    self.finalized_segments.add(self.segment_id)
+                self.in_speech = False
+                self.speech_chunks = []
+                self.speech_samples = 0
+                self.silence_samples = 0
+                self.partial_trigger = None
+                self.pre_roll.clear()
+                self.wake_event.set()
+            elif (
+                self.speech_samples >= min_partial_samples
+                and (now_mono - self.last_partial_scheduled_mono) >= partial_interval_s
+            ):
+                self.last_partial_scheduled_mono = now_mono
+                # Coalesce: overwrite any older unstarted partial trigger with latest state
+                self.partial_trigger = PartialTrigger(
+                    segment_id=self.segment_id,
+                    audio_capture_ms=self.newest_audio_capture_ms,
+                    rust_sent_at_ms=self.newest_rust_sent_at_ms or effective_rust_sent_ms,
+                    trigger_at_ms=now_ms,
+                )
+                self.wake_event.set()
+
+    def _run_transcribe(self, audio: Any, beam_size: int, use_vad_filter: bool) -> str:
+        kwargs: dict[str, Any] = {
+            "language": self.language,
+            "beam_size": beam_size,
+            "best_of": 1,
+            "temperature": 0.0,
+            "vad_filter": use_vad_filter,
+            "condition_on_previous_text": False,
+            "without_timestamps": True,
+        }
+        if use_vad_filter:
+            kwargs["vad_parameters"] = {
+                "min_silence_duration_ms": 250,
+                "speech_pad_ms": 100,
+            }
+
+        segments, _info = self.model.transcribe(audio, **kwargs)
         parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
         return " ".join(parts).strip()
 
@@ -336,66 +516,95 @@ class StreamingSttSession:
         self.device = LOCKED_DEVICE
         self.compute_type = LOCKED_COMPUTE_TYPE
         log_diag(f"PARTIAL STT device={self.device} compute_type={self.compute_type}")
-        return self._run_transcribe(audio, beam_size=1)
+        # Buffer is already RMS-gated & sliding-window bounded; skipping Silero VAD keeps partial fast
+        return self._run_transcribe(audio, beam_size=1, use_vad_filter=False)
 
     def transcribe_final(self, audio: Any) -> str:
         self.device = LOCKED_DEVICE
         self.compute_type = LOCKED_COMPUTE_TYPE
         log_diag(f"FINAL STT device={self.device} compute_type={self.compute_type}")
-        return self._run_transcribe(audio, beam_size=2)
+        return self._run_transcribe(audio, beam_size=2, use_vad_filter=True)
+
+    def _emit_transcript_with_metrics(
+        self,
+        segment_id: str,
+        text: str,
+        is_final: bool,
+        audio_capture_ms: int,
+        rust_sent_at_ms: int,
+        trigger_at_ms: int,
+        infer_start_ms: int,
+        infer_end_ms: int,
+        audio_window_ms: int,
+    ) -> None:
+        buffer_wait_ms = max(0, trigger_at_ms - rust_sent_at_ms) if rust_sent_at_ms > 0 else 0
+        partial_queue_wait_ms = max(0, infer_start_ms - trigger_at_ms)
+        whisper_inference_ms = max(0, infer_end_ms - infer_start_ms)
+        worker_total_ms = (
+            audio_capture_ms
+            + buffer_wait_ms
+            + partial_queue_wait_ms
+            + whisper_inference_ms
+        )
+
+        kind = "final" if is_final else "partial"
+        log_diag(
+            f"STT {kind} latency: {worker_total_ms} ms "
+            f"(audio_capture_ms={audio_capture_ms}, buffer_wait_ms={buffer_wait_ms}, "
+            f"partial_queue_wait_ms={partial_queue_wait_ms}, whisper_inference_ms={whisper_inference_ms}, "
+            f"audio_window_ms={audio_window_ms})"
+        )
+
+        emit(
+            {
+                "type": "transcript",
+                "segmentId": segment_id,
+                "text": text,
+                "isFinal": is_final,
+                "language": self.language,
+                "timestampMs": infer_end_ms,
+                "metrics": {
+                    "audioCaptureMs": audio_capture_ms,
+                    "bufferWaitMs": buffer_wait_ms,
+                    "partialQueueWaitMs": partial_queue_wait_ms,
+                    "whisperInferenceMs": whisper_inference_ms,
+                    "workerTotalMs": worker_total_ms,
+                    "workerEmitAtMs": infer_end_ms,
+                    "audioWindowMs": audio_window_ms,
+                },
+            }
+        )
 
     def run_inference_loop(self) -> None:
         import numpy as np
 
-        speech_chunks: list[np.ndarray] = []
-        speech_samples = 0
-        in_speech = False
-        silence_samples = 0
-        segment_id = uuid.uuid4().hex[:10]
-        last_partial_at = 0.0
-        last_partial_text = ""
-
-        rms_threshold = 0.012
-        min_partial_samples = int(0.65 * self.sample_rate)
-        silence_finalize_samples = int(0.65 * self.sample_rate)
-        max_utterance_samples = int(12.0 * self.sample_rate)
-        partial_interval_s = 0.55
+        max_partial_samples = int((self.tuning.max_partial_window_ms / 1000.0) * self.sample_rate)
 
         while not self.stop_event.is_set():
-            try:
-                chunk = self.audio_queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
+            self.wake_event.wait(timeout=0.05)
+            self.wake_event.clear()
 
-            if chunk is None:
-                break
+            while not self.stop_event.is_set():
+                final_job: Optional[FinalJob] = None
+                partial_job: Optional[PartialTrigger] = None
+                partial_audio: Any = None
 
-            rms = float(np.sqrt(np.mean(np.square(chunk)))) if chunk.size > 0 else 0.0
+                with self.buffer_lock:
+                    if self.final_queue:
+                        final_job = self.final_queue.popleft()
+                    elif self.partial_trigger is not None and self.in_speech and self.speech_chunks:
+                        partial_job = self.partial_trigger
+                        self.partial_trigger = None
+                        joined = np.concatenate(self.speech_chunks)
+                        if joined.size > max_partial_samples:
+                            partial_audio = joined[-max_partial_samples:]
+                        else:
+                            partial_audio = joined
 
-            if rms >= rms_threshold:
-                if not in_speech:
-                    in_speech = True
-                    segment_id = uuid.uuid4().hex[:10]
-                    last_partial_text = ""
-                silence_samples = 0
-                speech_chunks.append(chunk)
-                speech_samples += chunk.size
-            elif in_speech:
-                speech_chunks.append(chunk)
-                speech_samples += chunk.size
-                silence_samples += chunk.size
+                if final_job is None and partial_job is None:
+                    break
 
-            if not in_speech:
-                continue
-
-            now = time.monotonic()
-            should_finalize = (
-                silence_samples >= silence_finalize_samples
-                or speech_samples >= max_utterance_samples
-            )
-
-            if should_finalize:
-                if speech_samples >= int(0.35 * self.sample_rate):
+                if final_job is not None:
                     emit_status(
                         "transcribing",
                         "Menyelesaikan transkrip...",
@@ -403,19 +612,22 @@ class StreamingSttSession:
                         device=self.device,
                         compute_type=self.compute_type,
                     )
-                    audio_arr = np.concatenate(speech_chunks)
+                    infer_start_ms = now_epoch_ms()
                     try:
-                        text = self.transcribe_final(audio_arr)
+                        text = self.transcribe_final(final_job.audio)
+                        infer_end_ms = now_epoch_ms()
                         if text:
-                            emit(
-                                {
-                                    "type": "transcript",
-                                    "segmentId": segment_id,
-                                    "text": text,
-                                    "isFinal": True,
-                                    "language": self.language,
-                                    "timestampMs": int(time.time() * 1000),
-                                }
+                            window_ms = int((final_job.audio.size * 1000) / self.sample_rate)
+                            self._emit_transcript_with_metrics(
+                                segment_id=final_job.segment_id,
+                                text=text,
+                                is_final=True,
+                                audio_capture_ms=final_job.audio_capture_ms,
+                                rust_sent_at_ms=final_job.rust_sent_at_ms,
+                                trigger_at_ms=final_job.trigger_at_ms,
+                                infer_start_ms=infer_start_ms,
+                                infer_end_ms=infer_end_ms,
+                                audio_window_ms=window_ms,
                             )
                     except Exception as exc:
                         log_diag(f"Final inference traceback:\n{traceback.format_exc()}")
@@ -425,79 +637,98 @@ class StreamingSttSession:
                             f"Terjadi kesalahan saat inferensi final ({self.device}/{self.compute_type}, model={self.model_name}): {type(exc).__name__}: {exc}",
                             model=self.model_name,
                         )
-                        break
+                        return
 
-                speech_chunks = []
-                speech_samples = 0
-                silence_samples = 0
-                in_speech = False
-                last_partial_text = ""
-                emit_status(
-                    "listening",
-                    f"Mendengarkan ({self.language}) · {self.model_name} · CPU · int8",
-                    model=self.model_name,
-                    device=self.device,
-                    compute_type=self.compute_type,
-                )
-            elif (
-                speech_samples >= min_partial_samples
-                and (now - last_partial_at) >= partial_interval_s
-            ):
-                last_partial_at = now
-                emit_status(
-                    "transcribing",
-                    "Mentranskripsi suara...",
-                    model=self.model_name,
-                    device=self.device,
-                    compute_type=self.compute_type,
-                )
-                audio_arr = np.concatenate(speech_chunks)
-                try:
-                    text = self.transcribe_partial(audio_arr)
-                    if text and text != last_partial_text:
-                        last_partial_text = text
-                        emit(
-                            {
-                                "type": "transcript",
-                                "segmentId": segment_id,
-                                "text": text,
-                                "isFinal": False,
-                                "language": self.language,
-                                "timestampMs": int(time.time() * 1000),
-                            }
-                        )
-                except Exception as exc:
-                    log_diag(f"Partial inference traceback:\n{traceback.format_exc()}")
-                    emit_error(
-                        "STT_INFERENCE_FAILED",
-                        "Gagal mentranskripsi audio",
-                        f"Terjadi kesalahan saat inferensi parsial ({self.device}/{self.compute_type}, model={self.model_name}): {type(exc).__name__}: {exc}",
+                    emit_status(
+                        "listening",
+                        f"Mendengarkan ({self.language}) · {self.model_name} · CPU · int8",
                         model=self.model_name,
+                        device=self.device,
+                        compute_type=self.compute_type,
                     )
-                    break
+                    continue
+
+                if partial_job is not None and partial_audio is not None:
+                    emit_status(
+                        "transcribing",
+                        "Mentranskripsi suara...",
+                        model=self.model_name,
+                        device=self.device,
+                        compute_type=self.compute_type,
+                    )
+                    infer_start_ms = now_epoch_ms()
+                    try:
+                        text = self.transcribe_partial(partial_audio)
+                        infer_end_ms = now_epoch_ms()
+                        if text:
+                            with self.buffer_lock:
+                                already_finalized = partial_job.segment_id in self.finalized_segments
+                                text_changed = text != self.last_partial_text
+                                if not already_finalized and text_changed:
+                                    self.last_partial_text = text
+                            if not already_finalized and text_changed:
+                                window_ms = int((partial_audio.size * 1000) / self.sample_rate)
+                                self._emit_transcript_with_metrics(
+                                    segment_id=partial_job.segment_id,
+                                    text=text,
+                                    is_final=False,
+                                    audio_capture_ms=partial_job.audio_capture_ms,
+                                    rust_sent_at_ms=partial_job.rust_sent_at_ms,
+                                    trigger_at_ms=partial_job.trigger_at_ms,
+                                    infer_start_ms=infer_start_ms,
+                                    infer_end_ms=infer_end_ms,
+                                    audio_window_ms=window_ms,
+                                )
+                    except Exception as exc:
+                        log_diag(f"Partial inference traceback:\n{traceback.format_exc()}")
+                        emit_error(
+                            "STT_INFERENCE_FAILED",
+                            "Gagal mentranskripsi audio",
+                            f"Terjadi kesalahan saat inferensi parsial ({self.device}/{self.compute_type}, model={self.model_name}): {type(exc).__name__}: {exc}",
+                            model=self.model_name,
+                        )
+                        return
 
         # Flush remaining buffered speech cleanly on stop
-        if in_speech and speech_samples >= int(0.4 * self.sample_rate) and self.model is not None:
-            audio_arr = np.concatenate(speech_chunks)
+        remaining_audio = None
+        remaining_seg = ""
+        remaining_cap = 50
+        remaining_sent = 0
+        with self.buffer_lock:
+            if self.in_speech and self.speech_samples >= int(0.35 * self.sample_rate) and self.speech_chunks:
+                remaining_audio = np.concatenate(self.speech_chunks)
+                remaining_seg = self.segment_id
+                remaining_cap = self.newest_audio_capture_ms
+                remaining_sent = self.newest_rust_sent_at_ms
+                self.in_speech = False
+                self.speech_chunks = []
+
+        if remaining_audio is not None and self.model is not None:
+            infer_start_ms = now_epoch_ms()
             try:
-                text = self.transcribe_final(audio_arr)
+                text = self.transcribe_final(remaining_audio)
+                infer_end_ms = now_epoch_ms()
                 if text:
-                    emit(
-                        {
-                            "type": "transcript",
-                            "segmentId": segment_id,
-                            "text": text,
-                            "isFinal": True,
-                            "language": self.language,
-                            "timestampMs": int(time.time() * 1000),
-                        }
+                    window_ms = int((remaining_audio.size * 1000) / self.sample_rate)
+                    self._emit_transcript_with_metrics(
+                        segment_id=remaining_seg,
+                        text=text,
+                        is_final=True,
+                        audio_capture_ms=remaining_cap,
+                        rust_sent_at_ms=remaining_sent,
+                        trigger_at_ms=infer_start_ms,
+                        infer_start_ms=infer_start_ms,
+                        infer_end_ms=infer_end_ms,
+                        audio_window_ms=window_ms,
                     )
             except Exception:
                 pass
 
 
 def run_worker_stdio() -> int:
-    log_diag(f"STT worker started (python={sys.executable}, device={LOCKED_DEVICE}, compute_type={LOCKED_COMPUTE_TYPE})")
+    log_diag(
+        f"STT worker started (python={sys.executable}, device={LOCKED_DEVICE}, compute_type={LOCKED_COMPUTE_TYPE})"
+    )
     session: Optional[StreamingSttSession] = None
     worker_thread: Optional[threading.Thread] = None
 
@@ -535,10 +766,12 @@ def run_worker_stdio() -> int:
                         f"Ignoring non-CPU-INT8 request ({requested_dev}/{requested_ct}); enforcing device={LOCKED_DEVICE} compute_type={LOCKED_COMPUTE_TYPE}"
                     )
 
+                tuning = RealtimeTuning.from_init(cmd.get("realtimeTuning"))
                 session = StreamingSttSession(
                     model_name=model_name,
                     language=language,
                     models_dir=models_dir,
+                    tuning=tuning,
                 )
                 if not session.load_model_local_only():
                     return 1
@@ -557,14 +790,9 @@ def run_worker_stdio() -> int:
                 raw_bytes = base64.b64decode(b64)
                 pcm_i16 = np.frombuffer(raw_bytes, dtype=np.int16)
                 pcm_f32 = pcm_i16.astype(np.float32) / 32768.0
-                try:
-                    session.audio_queue.put_nowait(pcm_f32)
-                except queue.Full:
-                    try:
-                        session.audio_queue.get_nowait()
-                        session.audio_queue.put_nowait(pcm_f32)
-                    except queue.Empty:
-                        pass
+                audio_capture_ms = int(cmd.get("audioCaptureMs") or 50)
+                rust_sent_at_ms = int(cmd.get("rustSentAtMs") or 0)
+                session.on_audio_chunk(pcm_f32, audio_capture_ms, rust_sent_at_ms)
 
             elif cmd_type == "set_language" and session is not None:
                 new_lang = str(cmd.get("language") or "id")
@@ -581,10 +809,7 @@ def run_worker_stdio() -> int:
                 log_diag("STT worker stopping cleanly via stop command")
                 if session is not None:
                     session.stop_event.set()
-                    try:
-                        session.audio_queue.put_nowait(None)
-                    except queue.Full:
-                        pass
+                    session.wake_event.set()
                 if worker_thread is not None:
                     worker_thread.join(timeout=3.0)
                 return 0
@@ -600,10 +825,7 @@ def run_worker_stdio() -> int:
 
     if session is not None:
         session.stop_event.set()
-        try:
-            session.audio_queue.put_nowait(None)
-        except queue.Full:
-            pass
+        session.wake_event.set()
     if worker_thread is not None:
         worker_thread.join(timeout=2.0)
     return 0

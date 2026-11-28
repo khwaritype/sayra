@@ -59,6 +59,14 @@ const BROWSER_STT_CONFIG: SttConfig = {
   preferredDevice: 'cpu',
   cpuComputeType: 'int8',
   modelsDir: 'AppData/Local/Sayra/models (Desktop Tauri)',
+  realtimeTuning: {
+    pcmChunkMs: 50,
+    partialIntervalMs: 300,
+    minInferenceAudioMs: 350,
+    silenceDurationMs: 500,
+    maxPartialWindowMs: 3500,
+    maxUtteranceMs: 8000,
+  },
   availableModels: [
     {
       id: 'tiny',
