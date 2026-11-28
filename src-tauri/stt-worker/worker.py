@@ -21,6 +21,15 @@ import uuid
 from typing import Any, Optional
 
 
+FORBIDDEN_BACKEND_PAIRS = {
+    ("cuda", "float32"),
+    ("cuda", "float16"),
+    ("cpu", "float16"),
+    ("cpu", "bfloat16"),
+    ("cpu", "int8_float16"),
+}
+
+
 def configure_stdio_utf8() -> None:
     """Prevent Windows cp1252 encoding crashes when writing UTF-8 JSONL to pipes."""
     for stream_name in ("stdin", "stdout", "stderr"):
@@ -94,16 +103,39 @@ def check_runtime_dependencies() -> tuple[bool, Optional[str]]:
     return True, None
 
 
-def probe_cuda_safely() -> tuple[bool, list[str], str]:
+def is_cuda_runtime_error(err_str: str) -> bool:
+    lower = err_str.lower()
+    return (
+        "cublas" in lower
+        or "cudnn" in lower
+        or "cudart" in lower
+        or "cuda" in lower
+        or "cannot be loaded" in lower
+        or "float16" in lower
+    )
+
+
+def probe_cuda_runtime_safely() -> tuple[bool, list[str], str]:
     """
-    Probe CUDA support in an isolated short-lived subprocess so a broken native
-    CUDA/cuBLAS/cuDNN DLL on Windows can NEVER crash the main STT worker process.
+    Only invoked if CUDA is explicitly requested.
+    Verifies CUDA device count AND forces an actual CUDA kernel/StorageView check
+    in an isolated subprocess so missing cublas64_12.dll / cudnn DLLs are caught
+    before touching WhisperModel.
     """
     probe_code = (
         "import json, ctranslate2\n"
         "cnt = ctranslate2.get_cuda_device_count()\n"
-        "types = sorted(list(ctranslate2.get_supported_compute_types('cuda'))) if cnt > 0 else []\n"
-        "print(json.dumps({'count': cnt, 'types': types}))\n"
+        "if cnt <= 0:\n"
+        "    print(json.dumps({'ok': False, 'types': [], 'reason': 'count=0'}))\n"
+        "    raise SystemExit(0)\n"
+        "supported = set(ctranslate2.get_supported_compute_types('cuda'))\n"
+        "allowed = [ct for ct in ('int8_float16', 'int8') if ct in supported]\n"
+        "if not allowed:\n"
+        "    print(json.dumps({'ok': False, 'types': [], 'reason': 'no allowed compute_type'}))\n"
+        "    raise SystemExit(0)\n"
+        "arr = ctranslate2.StorageView.from_array(__import__('numpy').zeros((2, 2), dtype='float32')).to('cuda')\n"
+        "_ = arr.to('cpu')\n"
+        "print(json.dumps({'ok': True, 'types': allowed, 'reason': 'ok'}))\n"
     )
     try:
         kwargs: dict[str, Any] = {
@@ -117,60 +149,69 @@ def probe_cuda_safely() -> tuple[bool, list[str], str]:
         proc = subprocess.run([sys.executable, "-c", probe_code], **kwargs)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
-            return False, [], f"CUDA probe exit {proc.returncode}: {err or 'native DLL error'}"
+            return False, [], f"CUDA runtime probe exit {proc.returncode}: {err or 'native DLL error'}"
 
         data = json.loads((proc.stdout or "").strip() or "{}")
-        count = int(data.get("count", 0))
+        if not data.get("ok"):
+            return False, [], f"CUDA tidak siap ({data.get('reason', 'unavailable')})"
         types = [str(t) for t in data.get("types", [])]
-        if count <= 0:
-            return False, [], "GPU CUDA tidak terdeteksi (count=0)"
-        if not types:
-            return False, [], "GPU CUDA terdeteksi, tetapi tidak ada compute_type yang didukung"
-        return True, types, f"CUDA tersedia ({count} GPU, types={types})"
+        return True, types, f"CUDA siap (types={types})"
     except Exception as exc:
-        return False, [], f"Deteksi CUDA gagal ({exc})"
+        return False, [], f"CUDA probe gagal ({exc})"
 
 
-def build_backend_candidates(preferred_device: str = "auto") -> tuple[list[tuple[str, str]], list[str]]:
+def build_backend_candidates(
+    preferred_device: str = "cpu",
+    preferred_compute_type: str = "int8",
+) -> tuple[list[tuple[str, str]], list[str]]:
     """
-    Build ordered (device, compute_type) candidates safe for runtime:
-    - Never requests float16 on CPU.
-    - On CPU-only systems, selects ("cpu", "int8") directly, with ("cpu", "float32") fallback.
-    - Verifies CUDA in an isolated subprocess before attempting CUDA candidates.
+    Build deterministic backend candidates:
+    - Prioritizes ("cpu", "int8") by default without running hidden CUDA auto-detection.
+    - Never returns cuda/float32, cuda/float16, or cpu/float16.
+    - Never falls back to CUDA once CPU is selected.
     """
     candidates: list[tuple[str, str]] = []
     notes: list[str] = []
 
-    if preferred_device != "cpu":
-        cuda_ok, cuda_types, cuda_note = probe_cuda_safely()
+    req_device = (preferred_device or "cpu").strip().lower()
+    req_compute = (preferred_compute_type or "int8").strip().lower()
+
+    if req_device == "cuda":
+        cuda_ok, cuda_types, cuda_note = probe_cuda_runtime_safely()
         notes.append(cuda_note)
         log_diag(cuda_note)
         if cuda_ok:
-            for ct in ("float16", "int8_float16", "int8", "float32"):
-                if ct in cuda_types:
+            for ct in cuda_types:
+                if ("cuda", ct) not in FORBIDDEN_BACKEND_PAIRS:
                     candidates.append(("cuda", ct))
+        else:
+            log_diag("CUDA tidak lengkap/tidak tersedia -> beralih ke CPU INT8")
     else:
-        notes.append("Konfigurasi memilih mode CPU.")
+        notes.append("Mode CPU INT8 dipilih secara eksplisit.")
 
-    # Safe CPU candidates (NEVER float16 or int8_float16 on CPU)
+    # CPU candidates: strictly prioritize ("cpu", "int8") first, never float16
+    cpu_order = [req_compute] if req_device == "cpu" and req_compute in ("int8", "int8_float32", "float32") else []
+    for ct in ("int8", "int8_float32", "float32"):
+        if ct not in cpu_order:
+            cpu_order.append(ct)
+
     try:
         import ctranslate2  # type: ignore
 
         supported_cpu = set(ctranslate2.get_supported_compute_types("cpu"))
-        for ct in ("int8", "int8_float32", "float32"):
-            if ct in supported_cpu:
+        for ct in cpu_order:
+            if ct in supported_cpu and ("cpu", ct) not in FORBIDDEN_BACKEND_PAIRS:
                 candidates.append(("cpu", ct))
     except Exception as exc:
-        notes.append(f"Query compute_type CPU fallback ({exc}); menggunakan int8/float32.")
+        notes.append(f"Query compute_type CPU fallback ({exc}); menggunakan cpu/int8.")
 
-    if not any(dev == "cpu" for dev, _ in candidates):
-        candidates.extend([("cpu", "int8"), ("cpu", "float32")])
+    if ("cpu", "int8") not in candidates:
+        candidates.append(("cpu", "int8"))
 
-    # Ensure ("cpu", "int8") is always tried before ("cpu", "float32")
     ordered: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for pair in candidates:
-        if pair[0] == "cpu" and pair[1] in ("float16", "bfloat16", "int8_float16"):
+        if pair in FORBIDDEN_BACKEND_PAIRS:
             continue
         if pair not in seen:
             seen.add(pair)
@@ -263,16 +304,20 @@ class StreamingSttSession:
         model_name: str,
         language: str,
         models_dir: str,
-        preferred_device: str = "auto",
+        preferred_device: str = "cpu",
+        preferred_compute_type: str = "int8",
     ) -> None:
         self.model_name = model_name
         self.language = language or "id"
         self.models_dir = models_dir
-        self.preferred_device = preferred_device or "auto"
+        self.preferred_device = (preferred_device or "cpu").strip().lower()
+        self.preferred_compute_type = (preferred_compute_type or "int8").strip().lower()
         self.sample_rate = 16000
         self.audio_queue: queue.Queue[Optional[Any]] = queue.Queue(maxsize=256)
         self.stop_event = threading.Event()
         self.model: Any = None
+        self.loaded_model_ref: str = model_name
+        self.loaded_download_root: Optional[str] = None
         self.device: str = "cpu"
         self.compute_type: str = "int8"
 
@@ -291,6 +336,33 @@ class StreamingSttSession:
         sources.append((self.model_name, None))
         return sources
 
+    def _instantiate_whisper_model(
+        self,
+        model_ref: str,
+        download_root: Optional[str],
+        device: str,
+        compute_type: str,
+    ) -> Any:
+        from faster_whisper import WhisperModel  # type: ignore
+
+        if (device, compute_type) in FORBIDDEN_BACKEND_PAIRS:
+            raise ValueError(f"Kombinasi backend terlarang ditolak: {device}/{compute_type}")
+
+        # Explicit logging right before WhisperModel creation
+        log_diag(f"STT device: {device}")
+        log_diag(f"STT compute_type: {compute_type}")
+        log_diag(f"STT model: {self.model_name}")
+
+        kwargs: dict[str, Any] = {
+            "device": device,
+            "compute_type": compute_type,
+            "local_files_only": True,
+        }
+        if download_root is not None:
+            kwargs["download_root"] = download_root
+
+        return WhisperModel(model_ref, **kwargs)
+
     def load_model_local_only(self) -> bool:
         deps_ok, dep_err = check_runtime_dependencies()
         if not deps_ok:
@@ -302,15 +374,14 @@ class StreamingSttSession:
             )
             return False
 
-        from faster_whisper import WhisperModel  # type: ignore
-
         os.makedirs(self.models_dir, exist_ok=True)
-        candidates, probe_notes = build_backend_candidates(self.preferred_device)
+        candidates, probe_notes = build_backend_candidates(
+            self.preferred_device,
+            self.preferred_compute_type,
+        )
         model_sources = self._resolve_model_sources()
         attempt_failures: list[str] = list(probe_notes)
 
-        log_diag(f"STT model: {self.model_name}")
-        log_diag(f"STT models_dir: {self.models_dir}")
         log_diag(f"STT backend candidates: {candidates}")
 
         saw_backend_failure = False
@@ -323,43 +394,32 @@ class StreamingSttSession:
                 device=device,
                 compute_type=compute_type,
             )
-            log_diag(f"Trying STT device: {device}, STT compute_type: {compute_type}")
 
             missing_across_sources = True
             last_backend_exc: Optional[Exception] = None
 
             for model_ref, download_root in model_sources:
                 try:
-                    kwargs: dict[str, Any] = {
-                        "device": device,
-                        "compute_type": compute_type,
-                        "local_files_only": True,
-                    }
-                    if download_root is not None:
-                        kwargs["download_root"] = download_root
-
-                    self.model = WhisperModel(model_ref, **kwargs)
+                    self.model = self._instantiate_whisper_model(
+                        model_ref=model_ref,
+                        download_root=download_root,
+                        device=device,
+                        compute_type=compute_type,
+                    )
+                    self.loaded_model_ref = model_ref
+                    self.loaded_download_root = download_root
                     self.device = device
                     self.compute_type = compute_type
 
-                    log_diag(f"STT device: {device}")
-                    log_diag(f"STT compute_type: {compute_type}")
-                    log_diag(f"STT model: {self.model_name}")
-                    log_diag(f"STT model loaded successfully from: {model_ref} (root={download_root})")
+                    log_diag("STT model loaded successfully")
+                    log_diag(
+                        f"Loaded source={model_ref} root={download_root} device={device} compute_type={compute_type}"
+                    )
 
                     backend_tag = f"{device.upper()} · {compute_type}"
-                    fallback_note = ""
-                    if device == "cpu":
-                        cuda_failure = next(
-                            (n for n in attempt_failures if n.startswith("cuda/")),
-                            None,
-                        )
-                        if cuda_failure:
-                            fallback_note = f" (Fallback dari CUDA: {cuda_failure})"
-
                     emit_status(
                         "ready",
-                        f"STT siap ({self.model_name} · {backend_tag}){fallback_note}",
+                        f"STT siap ({self.model_name} · {backend_tag})",
                         model=self.model_name,
                         device=device,
                         compute_type=compute_type,
@@ -378,6 +438,7 @@ class StreamingSttSession:
                         continue
                     missing_across_sources = False
                     last_backend_exc = exc
+                    log_diag(f"WhisperModel load failed ({device}/{compute_type}): {exc}")
                     break
 
             if missing_across_sources and not saw_backend_failure:
@@ -393,7 +454,6 @@ class StreamingSttSession:
                 saw_backend_failure = True
                 msg = f"{device}/{compute_type}: {last_backend_exc}"
                 attempt_failures.append(msg)
-                log_diag(f"Backend candidate failed -> {msg}")
 
         emit_error(
             "STT_LOAD_FAILED",
@@ -402,6 +462,37 @@ class StreamingSttSession:
             model=self.model_name,
         )
         return False
+
+    def fallback_to_cpu_int8(self, reason: str) -> bool:
+        """Emergency runtime fallback if a non-CPU backend fails mid-inference."""
+        log_diag(f"Runtime fallback ke CPU INT8 dipicu karena: {reason}")
+        emit_status(
+            "loading_model",
+            f"Mengalihkan STT lokal \"{self.model_name}\" ke CPU · int8...",
+            model=self.model_name,
+            device="cpu",
+            compute_type="int8",
+        )
+        try:
+            self.model = self._instantiate_whisper_model(
+                model_ref=self.loaded_model_ref,
+                download_root=self.loaded_download_root,
+                device="cpu",
+                compute_type="int8",
+            )
+            self.device = "cpu"
+            self.compute_type = "int8"
+            log_diag("STT model loaded successfully")
+            return True
+        except Exception as exc:
+            log_diag(f"CPU INT8 fallback load gagal: {traceback.format_exc()}")
+            emit_error(
+                "STT_LOAD_FAILED",
+                "Gagal beralih ke CPU INT8",
+                f"Fallback CPU INT8 gagal setelah error ({reason}): {exc}",
+                model=self.model_name,
+            )
+            return False
 
     def transcribe_buffer(self, audio: Any, is_final: bool) -> str:
         beam_size = 2 if is_final else 1
@@ -421,6 +512,20 @@ class StreamingSttSession:
         )
         parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
         return " ".join(parts).strip()
+
+    def transcribe_with_guard(self, audio: Any, is_final: bool) -> str:
+        """
+        Shared inference path for BOTH partial and final transcription.
+        Uses the exact same self.model (CPU INT8), and recovers to CPU INT8
+        if any non-CPU runtime DLL error ever surfaces during transcribe().
+        """
+        try:
+            return self.transcribe_buffer(audio, is_final=is_final)
+        except Exception as exc:
+            if self.device != "cpu" and is_cuda_runtime_error(str(exc)):
+                if self.fallback_to_cpu_int8(str(exc)):
+                    return self.transcribe_buffer(audio, is_final=is_final)
+            raise
 
     def run_inference_loop(self) -> None:
         import numpy as np
@@ -483,7 +588,7 @@ class StreamingSttSession:
                     )
                     audio_arr = np.concatenate(speech_chunks)
                     try:
-                        text = self.transcribe_buffer(audio_arr, is_final=True)
+                        text = self.transcribe_with_guard(audio_arr, is_final=True)
                         if text:
                             emit(
                                 {
@@ -496,6 +601,7 @@ class StreamingSttSession:
                                 }
                             )
                     except Exception as exc:
+                        log_diag(f"Final inference traceback:\n{traceback.format_exc()}")
                         emit_error(
                             "STT_INFERENCE_FAILED",
                             "Gagal mentranskripsi audio",
@@ -530,7 +636,7 @@ class StreamingSttSession:
                 )
                 audio_arr = np.concatenate(speech_chunks)
                 try:
-                    text = self.transcribe_buffer(audio_arr, is_final=False)
+                    text = self.transcribe_with_guard(audio_arr, is_final=False)
                     if text and text != last_partial_text:
                         last_partial_text = text
                         emit(
@@ -544,6 +650,7 @@ class StreamingSttSession:
                             }
                         )
                 except Exception as exc:
+                    log_diag(f"Partial inference traceback:\n{traceback.format_exc()}")
                     emit_error(
                         "STT_INFERENCE_FAILED",
                         "Gagal mentranskripsi audio",
@@ -556,7 +663,7 @@ class StreamingSttSession:
         if in_speech and speech_samples >= int(0.4 * self.sample_rate) and self.model is not None:
             audio_arr = np.concatenate(speech_chunks)
             try:
-                text = self.transcribe_buffer(audio_arr, is_final=True)
+                text = self.transcribe_with_guard(audio_arr, is_final=True)
                 if text:
                     emit(
                         {
@@ -572,7 +679,10 @@ class StreamingSttSession:
                 pass
 
 
-def run_worker_stdio() -> int:
+def run_worker_stdio(
+    default_device: str = "cpu",
+    default_compute_type: str = "int8",
+) -> int:
     log_diag(f"STT worker started (python={sys.executable})")
     session: Optional[StreamingSttSession] = None
     worker_thread: Optional[threading.Thread] = None
@@ -604,13 +714,27 @@ def run_worker_stdio() -> int:
                 model_name = str(cmd.get("model") or "base")
                 language = str(cmd.get("language") or "id")
                 models_dir = str(cmd.get("modelsDir") or "./models")
-                preferred_device = str(cmd.get("device") or "auto")
+                req_device = str(
+                    cmd.get("device")
+                    or os.environ.get("SAYRA_STT_DEVICE")
+                    or default_device
+                    or "cpu"
+                ).strip().lower()
+                if req_device == "auto":
+                    req_device = "cpu"
+                req_compute = str(
+                    cmd.get("computeType")
+                    or os.environ.get("SAYRA_STT_COMPUTE_TYPE")
+                    or default_compute_type
+                    or "int8"
+                ).strip().lower()
 
                 session = StreamingSttSession(
                     model_name=model_name,
                     language=language,
                     models_dir=models_dir,
-                    preferred_device=preferred_device,
+                    preferred_device=req_device,
+                    preferred_compute_type=req_compute,
                 )
                 if not session.load_model_local_only():
                     return 1
@@ -685,12 +809,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Sayra faster-whisper local worker")
     parser.add_argument("--download-model", type=str, default="")
     parser.add_argument("--models-dir", type=str, default="./models")
+    parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--compute-type", type=str, default="int8")
     args = parser.parse_args()
 
     if args.download_model:
         return download_model_explicitly(args.download_model, args.models_dir)
 
-    return run_worker_stdio()
+    return run_worker_stdio(
+        default_device=args.device,
+        default_compute_type=args.compute_type,
+    )
 
 
 if __name__ == "__main__":

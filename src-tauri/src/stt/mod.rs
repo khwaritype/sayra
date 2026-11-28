@@ -302,15 +302,29 @@ impl SttManager {
             *lang_guard = language.clone();
         }
 
+        let target_device = "cpu";
+        let target_compute_type = "int8";
+
         let worker_cmd = resolve_worker_command(&app, &log_path)?;
         append_stt_log(
             &log_path,
             &format!("Starting STT worker: {}", worker_cmd.describe()),
         );
+        append_stt_log(&log_path, &format!("STT device: {}", target_device));
+        append_stt_log(
+            &log_path,
+            &format!("STT compute_type: {}", target_compute_type),
+        );
         append_stt_log(&log_path, &format!("STT model: {}", model_name));
         append_stt_log(&log_path, &format!("STT language: {}", language));
 
-        let mut cmd = build_os_command(&worker_cmd, &[]);
+        let extra_args = [
+            "--device",
+            target_device,
+            "--compute-type",
+            target_compute_type,
+        ];
+        let mut cmd = build_os_command(&worker_cmd, &extra_args);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -341,7 +355,8 @@ impl SttManager {
             "type": "init",
             "model": model_name,
             "language": language,
-            "device": "auto",
+            "device": target_device,
+            "computeType": target_compute_type,
             "modelsDir": models_dir.to_string_lossy().to_string(),
         });
         writeln!(stdin, "{}", init_payload)
@@ -455,16 +470,32 @@ impl SttManager {
                                 model,
                             } => {
                                 saw_explicit_error = true;
+                                let stderr_context = stdout_stderr_tail
+                                    .lock()
+                                    .ok()
+                                    .filter(|lines| !lines.is_empty())
+                                    .map(|lines| lines.join(" | "))
+                                    .unwrap_or_default();
+                                let full_message = if stderr_context.is_empty()
+                                    || message.contains(&stderr_context)
+                                {
+                                    message
+                                } else {
+                                    format!("{} | Detail stderr: {}", message, stderr_context)
+                                };
                                 append_stt_log(
                                     &stdout_log_path,
-                                    &format!("STT worker error [{}]: {} - {}", code, title, message),
+                                    &format!(
+                                        "STT worker error [{}]: {} - {}",
+                                        code, title, full_message
+                                    ),
                                 );
                                 let _ = stdout_app.emit(
                                     "stt-error",
                                     SttErrorPayload {
                                         code,
                                         title,
-                                        message,
+                                        message: full_message,
                                         model,
                                     },
                                 );
@@ -736,7 +767,9 @@ fn build_os_command(worker_cmd: &WorkerCommand, extra_args: &[&str]) -> Command 
 
     cmd.env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUNBUFFERED", "1");
+        .env("PYTHONUNBUFFERED", "1")
+        .env("SAYRA_STT_DEVICE", "cpu")
+        .env("SAYRA_STT_COMPUTE_TYPE", "int8");
 
     for arg in extra_args {
         cmd.arg(arg);

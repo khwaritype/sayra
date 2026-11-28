@@ -56,7 +56,7 @@ const BROWSER_STT_CONFIG: SttConfig = {
   engine: 'faster-whisper',
   activeModel: 'base',
   defaultLanguage: 'id',
-  preferredDevice: 'auto',
+  preferredDevice: 'cpu',
   cpuComputeType: 'int8',
   modelsDir: 'AppData/Local/Sayra/models (Desktop Tauri)',
   availableModels: [

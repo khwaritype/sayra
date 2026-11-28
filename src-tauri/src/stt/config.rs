@@ -110,7 +110,7 @@ pub fn build_stt_config(
         engine: "faster-whisper".to_string(),
         active_model: active_model.to_string(),
         default_language: default_language.to_string(),
-        preferred_device: "auto".to_string(),
+        preferred_device: "cpu".to_string(),
         cpu_compute_type: "int8".to_string(),
         models_dir: models_dir.to_string_lossy().to_string(),
         available_models,
