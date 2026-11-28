@@ -40,9 +40,9 @@ pub fn default_realtime_tuning() -> RealtimeSttConfig {
         pcm_chunk_ms: 50,
         partial_interval_ms: 300,
         min_inference_audio_ms: 350,
-        silence_duration_ms: 500,
-        max_partial_window_ms: 3500,
-        max_utterance_ms: 8000,
+        silence_duration_ms: 450,
+        max_partial_window_ms: 2800,
+        max_utterance_ms: 6500,
     }
 }
 

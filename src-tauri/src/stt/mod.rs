@@ -40,6 +40,13 @@ pub struct SttLatencyMetrics {
     pub worker_total_ms: u64,
     pub worker_emit_at_ms: u64,
     pub audio_window_ms: u64,
+    pub rms: f32,
+    pub peak: f32,
+    pub segment_count: u32,
+    pub token_count: u32,
+    pub mic_sample_rate_hz: u32,
+    pub mic_channels: u16,
+    pub model: String,
     pub rust_emitted_at_ms: Option<u64>,
 }
 
@@ -297,6 +304,8 @@ impl SttManager {
         &self,
         app: AppHandle,
         language: String,
+        mic_sample_rate_hz: u32,
+        mic_channels: u16,
         pcm_rx: mpsc::Receiver<Vec<f32>>,
     ) -> Result<(), String> {
         self.stop();
@@ -332,6 +341,13 @@ impl SttManager {
         );
         append_stt_log(&log_path, &format!("STT model: {}", model_name));
         append_stt_log(&log_path, &format!("STT language: {}", language));
+        append_stt_log(
+            &log_path,
+            &format!(
+                "STT mic format: {} Hz, {} ch -> 16000 Hz mono float32",
+                mic_sample_rate_hz, mic_channels
+            ),
+        );
 
         let extra_args = [
             "--device",
@@ -373,6 +389,8 @@ impl SttManager {
             "language": language,
             "device": target_device,
             "computeType": target_compute_type,
+            "micSampleRateHz": mic_sample_rate_hz,
+            "micChannels": mic_channels,
             "modelsDir": models_dir.to_string_lossy().to_string(),
             "realtimeTuning": {
                 "partialIntervalMs": tuning.partial_interval_ms,

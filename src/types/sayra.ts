@@ -73,7 +73,33 @@ export interface SttLatencyMetrics {
   workerTotalMs: number;
   workerEmitAtMs: number;
   audioWindowMs: number;
+  rms: number;
+  peak: number;
+  segmentCount: number;
+  tokenCount: number;
+  micSampleRateHz: number;
+  micChannels: number;
+  model: string;
   rustEmittedAtMs?: number | null;
+}
+
+export interface SttLatencySnapshot extends SttLatencyMetrics {
+  uiUpdateMs: number;
+  totalLatencyMs: number;
+  isFinal: boolean;
+  language: string;
+  recordedAtLabel: string;
+}
+
+export interface AbBenchmarkStats {
+  model: 'tiny' | 'base';
+  samples: number;
+  lastTotalMs: number;
+  avgTotalMs: number;
+  lastWhisperMs: number;
+  avgWhisperMs: number;
+  lastAudioDurationMs: number;
+  lastText: string;
 }
 
 export interface SttTranscriptPayload {

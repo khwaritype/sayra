@@ -58,7 +58,13 @@ fn start_session(
         Some(pcm_tx),
     )?;
 
-    if let Err(err) = stt_state.start(app, language, pcm_rx) {
+    if let Err(err) = stt_state.start(
+        app,
+        language,
+        capture_result.sample_rate_hz,
+        capture_result.channels,
+        pcm_rx,
+    ) {
         audio_state.stop_active();
         return Err(err);
     }

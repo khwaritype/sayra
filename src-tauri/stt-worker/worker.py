@@ -11,8 +11,10 @@ import argparse
 import base64
 from collections import deque
 from dataclasses import dataclass
+import inspect
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -114,6 +116,94 @@ def is_model_missing_error(err_str: str) -> bool:
     )
 
 
+def deduplicate_transcript_text(text: str) -> str:
+    """Collapse consecutive duplicated words/ngrams like 'halo halo semuanya' -> 'halo semuanya'."""
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    if not cleaned:
+        return ""
+
+    words = cleaned.split(" ")
+    # Pass 1: collapse immediate repeated 1-to-4 word n-grams
+    for n in (4, 3, 2, 1):
+        out: list[str] = []
+        i = 0
+        while i < len(words):
+            if (
+                i + 2 * n <= len(words)
+                and [w.lower().strip(".,!?") for w in words[i : i + n]]
+                == [w.lower().strip(".,!?") for w in words[i + n : i + 2 * n]]
+            ):
+                out.extend(words[i : i + n])
+                j = i + n
+                target = [w.lower().strip(".,!?") for w in words[i : i + n]]
+                while (
+                    j + n <= len(words)
+                    and [w.lower().strip(".,!?") for w in words[j : j + n]] == target
+                ):
+                    j += n
+                i = j
+            else:
+                out.append(words[i])
+                i += 1
+        words = out
+
+    return " ".join(words).strip()
+
+
+def preprocess_audio_for_whisper(
+    audio: Any,
+    sample_rate: int = 16000,
+    silence_gate: float = 0.004,
+) -> tuple[Any, float, float]:
+    """
+    Prepare 16kHz mono float32 audio for Whisper:
+    - Remove DC offset
+    - Trim excess leading/trailing silence (preserving 100ms pad)
+    - Gently normalize quiet Windows mics without clipping
+    Returns (processed_audio, rms, peak).
+    """
+    import numpy as np
+
+    if audio.size == 0:
+        return audio, 0.0, 0.0
+
+    arr = audio.astype(np.float32, copy=True)
+    arr -= float(np.mean(arr))
+
+    # Trim leading/trailing pure silence using 20ms frames
+    frame_len = max(1, int(0.02 * sample_rate))
+    num_frames = arr.size // frame_len
+    if num_frames > 10:
+        trimmed_view = arr[: num_frames * frame_len].reshape(num_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(np.square(trimmed_view), axis=1))
+        active = np.where(frame_rms >= silence_gate)[0]
+        if active.size > 0:
+            pad_frames = 5  # 100ms context pad on both sides
+            start_f = max(0, int(active[0]) - pad_frames)
+            end_f = min(num_frames, int(active[-1]) + 1 + pad_frames)
+            arr = arr[start_f * frame_len : min(arr.size, end_f * frame_len)]
+
+    rms = float(np.sqrt(np.mean(np.square(arr)))) if arr.size > 0 else 0.0
+    peak = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
+
+    # Gentle gain boost for quiet Windows microphones, peak-capped to avoid clipping
+    if 0.0015 < rms < 0.06 and peak > 0.0:
+        desired_gain = min(6.0, 0.08 / rms)
+        max_safe_gain = 0.90 / peak
+        gain = min(desired_gain, max_safe_gain)
+        if gain > 1.05:
+            arr *= gain
+            rms = float(np.sqrt(np.mean(np.square(arr))))
+            peak = float(np.max(np.abs(arr)))
+
+    if peak > 0.95:
+        arr = np.clip(arr, -0.95, 0.95)
+        peak = float(np.max(np.abs(arr)))
+        rms = float(np.sqrt(np.mean(np.square(arr))))
+
+    return arr, rms, peak
+
+
 def download_model_explicitly(model_name: str, models_dir: str) -> int:
     """
     Runs ONLY when the user explicitly requests downloading a missing local model.
@@ -185,10 +275,10 @@ def download_model_explicitly(model_name: str, models_dir: str) -> int:
 class RealtimeTuning:
     partial_interval_ms: int = 300
     min_inference_audio_ms: int = 350
-    silence_duration_ms: int = 500
-    max_partial_window_ms: int = 3500
-    max_utterance_ms: int = 8000
-    rms_threshold: float = 0.012
+    silence_duration_ms: int = 450
+    max_partial_window_ms: int = 2800
+    max_utterance_ms: int = 6500
+    rms_threshold: float = 0.006
 
     @classmethod
     def from_init(cls, raw: Optional[dict[str, Any]]) -> "RealtimeTuning":
@@ -204,6 +294,13 @@ class RealtimeTuning:
                 parsed = default
             return max(lo, min(hi, parsed))
 
+        rms_val = cls.rms_threshold
+        if "SAYRA_STT_RMS_THRESHOLD" in os.environ:
+            try:
+                rms_val = max(0.002, min(0.05, float(os.environ["SAYRA_STT_RMS_THRESHOLD"])))
+            except ValueError:
+                pass
+
         return cls(
             partial_interval_ms=pick_int(
                 "partialIntervalMs", "SAYRA_STT_PARTIAL_INTERVAL_MS", 300, 150, 2000
@@ -212,14 +309,15 @@ class RealtimeTuning:
                 "minInferenceAudioMs", "SAYRA_STT_MIN_INFERENCE_MS", 350, 200, 2000
             ),
             silence_duration_ms=pick_int(
-                "silenceDurationMs", "SAYRA_STT_SILENCE_MS", 500, 250, 2500
+                "silenceDurationMs", "SAYRA_STT_SILENCE_MS", 450, 250, 2500
             ),
             max_partial_window_ms=pick_int(
-                "maxPartialWindowMs", "SAYRA_STT_MAX_PARTIAL_WINDOW_MS", 3500, 1500, 8000
+                "maxPartialWindowMs", "SAYRA_STT_MAX_PARTIAL_WINDOW_MS", 2800, 1200, 8000
             ),
             max_utterance_ms=pick_int(
-                "maxUtteranceMs", "SAYRA_STT_MAX_UTTERANCE_MS", 8000, 4000, 15000
+                "maxUtteranceMs", "SAYRA_STT_MAX_UTTERANCE_MS", 6500, 3500, 15000
             ),
+            rms_threshold=rms_val,
         )
 
 
@@ -246,11 +344,15 @@ class StreamingSttSession:
         model_name: str,
         language: str,
         models_dir: str,
+        mic_sample_rate_hz: int = 16000,
+        mic_channels: int = 1,
         tuning: Optional[RealtimeTuning] = None,
     ) -> None:
         self.model_name = model_name
         self.language = language or "id"
         self.models_dir = models_dir
+        self.mic_sample_rate_hz = mic_sample_rate_hz
+        self.mic_channels = mic_channels
         self.tuning = tuning or RealtimeTuning()
         self.device: str = LOCKED_DEVICE
         self.compute_type: str = LOCKED_COMPUTE_TYPE
@@ -268,21 +370,17 @@ class StreamingSttSession:
         self.in_speech: bool = False
         self.segment_id: str = uuid.uuid4().hex[:10]
         self.last_partial_scheduled_mono: float = 0.0
+        self.last_infer_finished_mono: float = 0.0
         self.newest_audio_capture_ms: int = 50
         self.newest_rust_sent_at_ms: int = 0
         self.partial_trigger: Optional[PartialTrigger] = None
-        self.final_queue: deque[FinalJob] = deque(maxlen=8)
+        self.final_queue: deque[FinalJob] = deque(maxlen=2)
         self.finalized_segments: set[str] = set()
         self.last_partial_text: str = ""
         self.model: Any = None
+        self.transcribe_supported_params: set[str] = set()
 
     def _resolve_model_sources(self) -> list[tuple[str, Optional[str]]]:
-        """
-        Check local model locations strictly with local_files_only=True:
-        1. Dedicated Sayra models_dir/<model_name>
-        2. Sayra models_dir HuggingFace cache
-        3. Default system HuggingFace cache (in case model was cached locally before)
-        """
         sources: list[tuple[str, Optional[str]]] = []
         direct_subdir = os.path.join(self.models_dir, self.model_name)
         if os.path.isdir(direct_subdir) and os.listdir(direct_subdir):
@@ -298,12 +396,17 @@ class StreamingSttSession:
         log_diag(f"STT compute_type: {self.compute_type}")
         log_diag(f"STT model: {self.model_name}")
         log_diag(
+            f"STT audio format: mic_sample_rate_hz={self.mic_sample_rate_hz}, "
+            f"mic_channels={self.mic_channels}, whisper_input=16000Hz mono float32"
+        )
+        log_diag(
             "STT realtime tuning: "
             f"partial_interval_ms={self.tuning.partial_interval_ms}, "
             f"min_inference_audio_ms={self.tuning.min_inference_audio_ms}, "
             f"silence_duration_ms={self.tuning.silence_duration_ms}, "
             f"max_partial_window_ms={self.tuning.max_partial_window_ms}, "
-            f"max_utterance_ms={self.tuning.max_utterance_ms}"
+            f"max_utterance_ms={self.tuning.max_utterance_ms}, "
+            f"rms_threshold={self.tuning.rms_threshold}"
         )
 
         kwargs: dict[str, Any] = {
@@ -350,6 +453,12 @@ class StreamingSttSession:
                 )
                 self.device = LOCKED_DEVICE
                 self.compute_type = LOCKED_COMPUTE_TYPE
+                try:
+                    self.transcribe_supported_params = set(
+                        inspect.signature(self.model.transcribe).parameters.keys()
+                    )
+                except Exception:
+                    self.transcribe_supported_params = set()
 
                 log_diag("STT model loaded successfully")
                 log_diag(
@@ -481,9 +590,10 @@ class StreamingSttSession:
             elif (
                 self.speech_samples >= min_partial_samples
                 and (now_mono - self.last_partial_scheduled_mono) >= partial_interval_s
+                and (now_mono - self.last_infer_finished_mono) >= 0.10
             ):
                 self.last_partial_scheduled_mono = now_mono
-                # Coalesce: overwrite any older unstarted partial trigger with latest state
+                # Latest-audio coalescing: overwrite older unstarted partial trigger
                 self.partial_trigger = PartialTrigger(
                     segment_id=self.segment_id,
                     audio_capture_ms=self.newest_audio_capture_ms,
@@ -492,34 +602,68 @@ class StreamingSttSession:
                 )
                 self.wake_event.set()
 
-    def _run_transcribe(self, audio: Any, beam_size: int, use_vad_filter: bool) -> str:
+    def _run_transcribe(
+        self, audio: Any, beam_size: int, use_vad_filter: bool
+    ) -> tuple[str, int, int, float, float, int]:
+        processed, rms, peak = preprocess_audio_for_whisper(
+            audio,
+            sample_rate=self.sample_rate,
+            silence_gate=self.tuning.rms_threshold * 0.65,
+        )
+        if processed.size < int(0.20 * self.sample_rate) or rms < 0.0015:
+            return "", 0, 0, rms, peak, 0
+
         kwargs: dict[str, Any] = {
-            "language": self.language,
+            "language": self.language,  # Explicit language (e.g. 'id'), never auto-detect per chunk
+            "task": "transcribe",
             "beam_size": beam_size,
             "best_of": 1,
             "temperature": 0.0,
             "vad_filter": use_vad_filter,
             "condition_on_previous_text": False,
             "without_timestamps": True,
+            "word_timestamps": False,
+            "initial_prompt": None,
+            "patience": 1.0,
         }
+        if "repetition_penalty" in self.transcribe_supported_params:
+            kwargs["repetition_penalty"] = 1.12
+        if "no_repeat_ngram_size" in self.transcribe_supported_params:
+            kwargs["no_repeat_ngram_size"] = 3
         if use_vad_filter:
             kwargs["vad_parameters"] = {
                 "min_silence_duration_ms": 250,
                 "speech_pad_ms": 100,
             }
 
-        segments, _info = self.model.transcribe(audio, **kwargs)
-        parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
-        return " ".join(parts).strip()
+        segments_iter, _info = self.model.transcribe(processed, **kwargs)
+        parts: list[str] = []
+        seg_count = 0
+        token_count = 0
+        for seg in segments_iter:
+            seg_count += 1
+            tokens = getattr(seg, "tokens", None)
+            if tokens is not None:
+                token_count += len(tokens)
+            txt = (seg.text or "").strip()
+            if txt:
+                parts.append(txt)
 
-    def transcribe_partial(self, audio: Any) -> str:
+        text = deduplicate_transcript_text(" ".join(parts))
+        sent_dur_ms = int((processed.size * 1000) / self.sample_rate)
+        return text, seg_count, token_count, rms, peak, sent_dur_ms
+
+    def transcribe_partial(
+        self, audio: Any
+    ) -> tuple[str, int, int, float, float, int]:
         self.device = LOCKED_DEVICE
         self.compute_type = LOCKED_COMPUTE_TYPE
         log_diag(f"PARTIAL STT device={self.device} compute_type={self.compute_type}")
-        # Buffer is already RMS-gated & sliding-window bounded; skipping Silero VAD keeps partial fast
         return self._run_transcribe(audio, beam_size=1, use_vad_filter=False)
 
-    def transcribe_final(self, audio: Any) -> str:
+    def transcribe_final(
+        self, audio: Any
+    ) -> tuple[str, int, int, float, float, int]:
         self.device = LOCKED_DEVICE
         self.compute_type = LOCKED_COMPUTE_TYPE
         log_diag(f"FINAL STT device={self.device} compute_type={self.compute_type}")
@@ -536,6 +680,10 @@ class StreamingSttSession:
         infer_start_ms: int,
         infer_end_ms: int,
         audio_window_ms: int,
+        rms: float,
+        peak: float,
+        seg_count: int,
+        token_count: int,
     ) -> None:
         buffer_wait_ms = max(0, trigger_at_ms - rust_sent_at_ms) if rust_sent_at_ms > 0 else 0
         partial_queue_wait_ms = max(0, infer_start_ms - trigger_at_ms)
@@ -549,10 +697,12 @@ class StreamingSttSession:
 
         kind = "final" if is_final else "partial"
         log_diag(
-            f"STT {kind} latency: {worker_total_ms} ms "
-            f"(audio_capture_ms={audio_capture_ms}, buffer_wait_ms={buffer_wait_ms}, "
-            f"partial_queue_wait_ms={partial_queue_wait_ms}, whisper_inference_ms={whisper_inference_ms}, "
-            f"audio_window_ms={audio_window_ms})"
+            f"STT latency: {worker_total_ms} ms | kind={kind} | "
+            f"model={self.model_name} device={self.device} compute_type={self.compute_type} lang={self.language} | "
+            f"audio_capture_ms={audio_capture_ms} buffer_wait_ms={buffer_wait_ms} "
+            f"partial_queue_wait_ms={partial_queue_wait_ms} whisper_inference_ms={whisper_inference_ms} | "
+            f"mic={self.mic_sample_rate_hz}Hz/{self.mic_channels}ch audio_dur={audio_window_ms}ms "
+            f"rms={rms:.4f} peak={peak:.4f} segs={seg_count} tokens={token_count}"
         )
 
         emit(
@@ -571,6 +721,13 @@ class StreamingSttSession:
                     "workerTotalMs": worker_total_ms,
                     "workerEmitAtMs": infer_end_ms,
                     "audioWindowMs": audio_window_ms,
+                    "rms": round(rms, 4),
+                    "peak": round(peak, 4),
+                    "segmentCount": seg_count,
+                    "tokenCount": token_count,
+                    "micSampleRateHz": self.mic_sample_rate_hz,
+                    "micChannels": self.mic_channels,
+                    "model": self.model_name,
                 },
             }
         )
@@ -614,10 +771,12 @@ class StreamingSttSession:
                     )
                     infer_start_ms = now_epoch_ms()
                     try:
-                        text = self.transcribe_final(final_job.audio)
+                        text, seg_count, token_count, rms, peak, sent_dur_ms = (
+                            self.transcribe_final(final_job.audio)
+                        )
                         infer_end_ms = now_epoch_ms()
+                        self.last_infer_finished_mono = time.monotonic()
                         if text:
-                            window_ms = int((final_job.audio.size * 1000) / self.sample_rate)
                             self._emit_transcript_with_metrics(
                                 segment_id=final_job.segment_id,
                                 text=text,
@@ -627,7 +786,11 @@ class StreamingSttSession:
                                 trigger_at_ms=final_job.trigger_at_ms,
                                 infer_start_ms=infer_start_ms,
                                 infer_end_ms=infer_end_ms,
-                                audio_window_ms=window_ms,
+                                audio_window_ms=sent_dur_ms,
+                                rms=rms,
+                                peak=peak,
+                                seg_count=seg_count,
+                                token_count=token_count,
                             )
                     except Exception as exc:
                         log_diag(f"Final inference traceback:\n{traceback.format_exc()}")
@@ -658,8 +821,11 @@ class StreamingSttSession:
                     )
                     infer_start_ms = now_epoch_ms()
                     try:
-                        text = self.transcribe_partial(partial_audio)
+                        text, seg_count, token_count, rms, peak, sent_dur_ms = (
+                            self.transcribe_partial(partial_audio)
+                        )
                         infer_end_ms = now_epoch_ms()
+                        self.last_infer_finished_mono = time.monotonic()
                         if text:
                             with self.buffer_lock:
                                 already_finalized = partial_job.segment_id in self.finalized_segments
@@ -667,7 +833,6 @@ class StreamingSttSession:
                                 if not already_finalized and text_changed:
                                     self.last_partial_text = text
                             if not already_finalized and text_changed:
-                                window_ms = int((partial_audio.size * 1000) / self.sample_rate)
                                 self._emit_transcript_with_metrics(
                                     segment_id=partial_job.segment_id,
                                     text=text,
@@ -677,7 +842,11 @@ class StreamingSttSession:
                                     trigger_at_ms=partial_job.trigger_at_ms,
                                     infer_start_ms=infer_start_ms,
                                     infer_end_ms=infer_end_ms,
-                                    audio_window_ms=window_ms,
+                                    audio_window_ms=sent_dur_ms,
+                                    rms=rms,
+                                    peak=peak,
+                                    seg_count=seg_count,
+                                    token_count=token_count,
                                 )
                     except Exception as exc:
                         log_diag(f"Partial inference traceback:\n{traceback.format_exc()}")
@@ -695,7 +864,7 @@ class StreamingSttSession:
         remaining_cap = 50
         remaining_sent = 0
         with self.buffer_lock:
-            if self.in_speech and self.speech_samples >= int(0.35 * self.sample_rate) and self.speech_chunks:
+            if self.in_speech and self.speech_samples >= int(0.30 * self.sample_rate) and self.speech_chunks:
                 remaining_audio = np.concatenate(self.speech_chunks)
                 remaining_seg = self.segment_id
                 remaining_cap = self.newest_audio_capture_ms
@@ -706,10 +875,11 @@ class StreamingSttSession:
         if remaining_audio is not None and self.model is not None:
             infer_start_ms = now_epoch_ms()
             try:
-                text = self.transcribe_final(remaining_audio)
+                text, seg_count, token_count, rms, peak, sent_dur_ms = (
+                    self.transcribe_final(remaining_audio)
+                )
                 infer_end_ms = now_epoch_ms()
                 if text:
-                    window_ms = int((remaining_audio.size * 1000) / self.sample_rate)
                     self._emit_transcript_with_metrics(
                         segment_id=remaining_seg,
                         text=text,
@@ -719,7 +889,11 @@ class StreamingSttSession:
                         trigger_at_ms=infer_start_ms,
                         infer_start_ms=infer_start_ms,
                         infer_end_ms=infer_end_ms,
-                        audio_window_ms=window_ms,
+                        audio_window_ms=sent_dur_ms,
+                        rms=rms,
+                        peak=peak,
+                        seg_count=seg_count,
+                        token_count=token_count,
                     )
             except Exception:
                 pass
@@ -759,6 +933,8 @@ def run_worker_stdio() -> int:
                 model_name = str(cmd.get("model") or "base")
                 language = str(cmd.get("language") or "id")
                 models_dir = str(cmd.get("modelsDir") or "./models")
+                mic_sample_rate_hz = int(cmd.get("micSampleRateHz") or 16000)
+                mic_channels = int(cmd.get("micChannels") or 1)
                 requested_dev = str(cmd.get("device") or LOCKED_DEVICE).strip().lower()
                 requested_ct = str(cmd.get("computeType") or LOCKED_COMPUTE_TYPE).strip().lower()
                 if requested_dev != LOCKED_DEVICE or requested_ct != LOCKED_COMPUTE_TYPE:
@@ -771,6 +947,8 @@ def run_worker_stdio() -> int:
                     model_name=model_name,
                     language=language,
                     models_dir=models_dir,
+                    mic_sample_rate_hz=mic_sample_rate_hz,
+                    mic_channels=mic_channels,
                     tuning=tuning,
                 )
                 if not session.load_model_local_only():

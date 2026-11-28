@@ -5,6 +5,7 @@ import {
 } from '../data/mockData';
 import { isTauriRuntime, sayraBridge } from '../services/sayraBridge';
 import type {
+  AbBenchmarkStats,
   AppErrorState,
   AudioLevelPayload,
   LanguageOption,
@@ -12,12 +13,60 @@ import type {
   SessionLifecycleState,
   SttConfig,
   SttDownloadProgressPayload,
+  SttLatencySnapshot,
   SttStatusCode,
   SttStatusPayload,
   SttTranscriptPayload,
   SubsystemStatusItem,
   SubtitleLine,
 } from '../types/sayra';
+
+function reconcileTranscriptText(raw: string): string {
+  let words = raw.trim().replace(/\s+/g, ' ').split(' ').filter(Boolean);
+  if (words.length <= 1) return words.join(' ');
+
+  const normalize = (w: string) => w.toLowerCase().replace(/[.,!?]+$/g, '');
+  for (const n of [3, 2, 1]) {
+    const out: string[] = [];
+    let i = 0;
+    while (i < words.length) {
+      const canCompare = i + 2 * n <= words.length;
+      let isDup = false;
+      if (canCompare) {
+        isDup = true;
+        for (let k = 0; k < n; k++) {
+          if (normalize(words[i + k]) !== normalize(words[i + n + k])) {
+            isDup = false;
+            break;
+          }
+        }
+      }
+      if (isDup) {
+        for (let k = 0; k < n; k++) {
+          out.push(words[i + k]);
+        }
+        let j = i + n;
+        while (j + n <= words.length) {
+          let nextDup = true;
+          for (let k = 0; k < n; k++) {
+            if (normalize(words[j + k]) !== normalize(words[i + k])) {
+              nextDup = false;
+              break;
+            }
+          }
+          if (!nextDup) break;
+          j += n;
+        }
+        i = j;
+      } else {
+        out.push(words[i]);
+        i += 1;
+      }
+    }
+    words = out;
+  }
+  return words.join(' ');
+}
 
 function formatTimestamp(date = new Date()): string {
   return date.toLocaleTimeString('id-ID', {
@@ -86,9 +135,18 @@ export function useSayraSession() {
   const [runtimeMode] = useState<'tauri' | 'web-audio'>(() =>
     isTauriRuntime() ? 'tauri' : 'web-audio',
   );
+  const [diagnosticModeOpen, setDiagnosticModeOpen] = useState<boolean>(false);
+  const [latestLatency, setLatestLatency] = useState<SttLatencySnapshot | null>(
+    null,
+  );
+  const [abBenchmarks, setAbBenchmarks] = useState<{
+    tiny: AbBenchmarkStats | null;
+    base: AbBenchmarkStats | null;
+  }>({ tiny: null, base: null });
 
   const elapsedTimerRef = useRef<number | null>(null);
   const lifecycleRef = useRef<SessionLifecycleState>(lifecycle);
+  const pendingRestartAfterStopRef = useRef<boolean>(false);
 
   useEffect(() => {
     lifecycleRef.current = lifecycle;
@@ -273,11 +331,14 @@ export function useSayraSession() {
   }, []);
 
   const handleSttTranscript = useCallback((payload: SttTranscriptPayload) => {
+    const cleanText = reconcileTranscriptText(payload.text);
+    if (!cleanText) return;
+
     const line: SubtitleLine = {
       id: payload.isFinal
         ? `final-${payload.segmentId}-${payload.timestampMs}`
         : `partial-${payload.segmentId}`,
-      text: payload.text,
+      text: cleanText,
       isFinal: payload.isFinal,
       language: (payload.language as LanguageOption['code']) || 'id',
       timestampLabel: formatTimestamp(new Date(payload.timestampMs)),
@@ -291,22 +352,67 @@ export function useSayraSession() {
     }
 
     const metrics = payload.metrics;
-    if (metrics && typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    if (
+      metrics &&
+      typeof window !== 'undefined' &&
+      typeof window.requestAnimationFrame === 'function'
+    ) {
       window.requestAnimationFrame(() => {
         const uiPaintAtMs = Date.now();
         const uiUpdateMs = Math.max(0, uiPaintAtMs - metrics.workerEmitAtMs);
         const totalLatencyMs = metrics.workerTotalMs + uiUpdateMs;
         const kind = payload.isFinal ? 'final' : 'partial';
+
         console.info(
-          `STT ${kind} latency: ${totalLatencyMs} ms ` +
+          `STT latency: ${totalLatencyMs} ms ` +
+            `[${kind} · ${metrics.model} · cpu/int8 · lang=${payload.language}] ` +
             `(audio_capture_ms=${metrics.audioCaptureMs}, ` +
             `buffer_wait_ms=${metrics.bufferWaitMs}, ` +
             `partial_queue_wait_ms=${metrics.partialQueueWaitMs}, ` +
             `whisper_inference_ms=${metrics.whisperInferenceMs}, ` +
             `ui_update_ms=${uiUpdateMs}, ` +
             `total_latency_ms=${totalLatencyMs}, ` +
-            `audio_window_ms=${metrics.audioWindowMs})`,
+            `audio_dur_ms=${metrics.audioWindowMs}, ` +
+            `rms=${metrics.rms}, peak=${metrics.peak}, ` +
+            `segs=${metrics.segmentCount}, tokens=${metrics.tokenCount})`,
         );
+
+        const snapshot: SttLatencySnapshot = {
+          ...metrics,
+          uiUpdateMs,
+          totalLatencyMs,
+          isFinal: payload.isFinal,
+          language: payload.language,
+          recordedAtLabel: formatTimestamp(new Date(uiPaintAtMs)),
+        };
+        setLatestLatency(snapshot);
+
+        if (metrics.model === 'tiny' || metrics.model === 'base') {
+          const mKey = metrics.model;
+          setAbBenchmarks((prev) => {
+            const existing = prev[mKey];
+            const samples = (existing?.samples ?? 0) + 1;
+            const prevTotalSum =
+              (existing?.avgTotalMs ?? 0) * (existing?.samples ?? 0);
+            const prevWhisperSum =
+              (existing?.avgWhisperMs ?? 0) * (existing?.samples ?? 0);
+            return {
+              ...prev,
+              [mKey]: {
+                model: mKey,
+                samples,
+                lastTotalMs: totalLatencyMs,
+                avgTotalMs: Math.round((prevTotalSum + totalLatencyMs) / samples),
+                lastWhisperMs: metrics.whisperInferenceMs,
+                avgWhisperMs: Math.round(
+                  (prevWhisperSum + metrics.whisperInferenceMs) / samples,
+                ),
+                lastAudioDurationMs: metrics.audioWindowMs,
+                lastText: cleanText,
+              },
+            };
+          });
+        }
       });
     }
   }, []);
@@ -615,6 +721,32 @@ export function useSayraSession() {
     sttStatus,
   ]);
 
+  useEffect(() => {
+    if (lifecycle === 'ready' && pendingRestartAfterStopRef.current) {
+      pendingRestartAfterStopRef.current = false;
+      void startSession();
+    }
+  }, [lifecycle, startSession]);
+
+  const switchDiagnosticModel = useCallback(
+    async (targetModel: 'tiny' | 'base') => {
+      if (lifecycle === 'starting' || lifecycle === 'stopping') return;
+      if (lifecycle === 'live') {
+        await stopSession();
+        await handleModelChange(targetModel);
+        pendingRestartAfterStopRef.current = true;
+      } else {
+        await handleModelChange(targetModel);
+      }
+    },
+    [handleModelChange, lifecycle, stopSession],
+  );
+
+  const clearAbBenchmarks = useCallback(() => {
+    setAbBenchmarks({ tiny: null, base: null });
+    setLatestLatency(null);
+  }, []);
+
   return {
     microphones,
     isRefreshingMics,
@@ -645,6 +777,12 @@ export function useSayraSession() {
     latestFinalSubtitle: historySubtitles[0] ?? null,
     subsystems,
     runtimeMode,
+    diagnosticModeOpen,
+    setDiagnosticModeOpen,
+    latestLatency,
+    abBenchmarks,
+    switchDiagnosticModel,
+    clearAbBenchmarks,
     toggleSession,
     triggerSampleLine,
     clearPreview,

@@ -45,6 +45,8 @@ pub struct BridgeSessionResult {
     pub runtime: String,
     pub message: String,
     pub device_name: String,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
 }
 
 #[derive(Serialize, Clone)]
@@ -84,32 +86,78 @@ impl AudioCaptureState {
     }
 }
 
-/// Converts multi-channel interleaved PCM frames to mono 16kHz f32 chunks (~50ms = 800 samples)
-/// and forwards them non-blockingly to the decoupled STT channel.
+/// Converts multi-channel interleaved PCM frames to anti-aliased mono 16kHz f32 chunks (~50ms = 800 samples)
+/// in a single pass and forwards them non-blockingly to the decoupled STT channel.
 struct Pcm16kConverter {
     channels: usize,
     in_rate: u32,
     phase: f64,
     prev_sample: f32,
     has_prev: bool,
+    // 2nd-order Butterworth anti-aliasing lowpass state (Direct Form II Transposed)
+    use_lowpass: bool,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
     pending_16k: Vec<f32>,
     tx: Option<SyncSender<Vec<f32>>>,
 }
 
 impl Pcm16kConverter {
     fn new(channels: usize, in_rate: u32, tx: Option<SyncSender<Vec<f32>>>) -> Self {
+        let rate = in_rate.max(8000);
+        let use_lowpass = rate > 16000;
+        let (b0, b1, b2, a1, a2) = if use_lowpass {
+            let fc = 7000.0_f64.min(0.42 * rate as f64);
+            let k = (std::f64::consts::PI * fc / rate as f64).tan();
+            let norm = 1.0 / (1.0 + std::f64::consts::SQRT_2 * k + k * k);
+            let b0 = k * k * norm;
+            let b1 = 2.0 * b0;
+            let b2 = b0;
+            let a1 = 2.0 * (k * k - 1.0) * norm;
+            let a2 = (1.0 - std::f64::consts::SQRT_2 * k + k * k) * norm;
+            (b0, b1, b2, a1, a2)
+        } else {
+            (1.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
         Self {
             channels: channels.max(1),
-            in_rate: in_rate.max(8000),
+            in_rate: rate,
             phase: 0.0,
             prev_sample: 0.0,
             has_prev: false,
+            use_lowpass,
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: 0.0,
+            z2: 0.0,
             pending_16k: Vec::with_capacity(1024),
             tx,
         }
     }
 
-    fn push_mono_sample(&mut self, sample: f32) {
+    #[inline]
+    fn filter_sample(&mut self, sample: f32) -> f32 {
+        if !self.use_lowpass {
+            return sample;
+        }
+        let x = sample as f64;
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y as f32
+    }
+
+    fn push_mono_sample(&mut self, raw_sample: f32) {
+        let sample = self.filter_sample(raw_sample);
         if self.in_rate == 16000 {
             self.pending_16k.push(sample);
         } else {
@@ -123,8 +171,8 @@ impl Pcm16kConverter {
             self.phase += step;
             while self.phase >= 1.0 {
                 self.phase -= 1.0;
-                // Linear interpolation across input samples
-                let frac = (1.0 - self.phase).clamp(0.0, 1.0) as f32;
+                // Exact fractional crossing within [prev_sample, sample]
+                let frac = (1.0 - (self.phase / step)).clamp(0.0, 1.0) as f32;
                 let interp = self.prev_sample + (sample - self.prev_sample) * frac;
                 self.pending_16k.push(interp);
             }
@@ -487,10 +535,12 @@ pub fn start_capture(
                 started_at: now,
                 runtime: "tauri".to_string(),
                 message: format!(
-                    "Audio capture aktif pada \"{}\" (bahasa target: {}).",
-                    device_name, language
+                    "Audio capture aktif pada \"{}\" ({} Hz · {} ch · target: {}).",
+                    device_name, in_rate, channels, language
                 ),
                 device_name,
+                sample_rate_hz: in_rate,
+                channels: channels as u16,
             })
         }
         Ok(Err(err_msg)) => {

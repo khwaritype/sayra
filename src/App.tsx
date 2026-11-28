@@ -69,6 +69,16 @@ export default function App() {
               onToggleSession={session.toggleSession}
               onTriggerSample={session.triggerSampleLine}
               onClearPreview={session.clearPreview}
+              diagnosticModeOpen={session.diagnosticModeOpen}
+              onToggleDiagnosticMode={() =>
+                session.setDiagnosticModeOpen((prev) => !prev)
+              }
+              latestLatency={session.latestLatency}
+              abBenchmarks={session.abBenchmarks}
+              onSwitchDiagnosticModel={(modelId) =>
+                void session.switchDiagnosticModel(modelId)
+              }
+              onClearAbBenchmarks={session.clearAbBenchmarks}
             />
           ) : (
             <FuturePhaseView

@@ -63,9 +63,9 @@ const BROWSER_STT_CONFIG: SttConfig = {
     pcmChunkMs: 50,
     partialIntervalMs: 300,
     minInferenceAudioMs: 350,
-    silenceDurationMs: 500,
-    maxPartialWindowMs: 3500,
-    maxUtteranceMs: 8000,
+    silenceDurationMs: 450,
+    maxPartialWindowMs: 2800,
+    maxUtteranceMs: 6500,
   },
   availableModels: [
     {

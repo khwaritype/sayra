@@ -1,4 +1,5 @@
 import {
+  Activity,
   AlertTriangle,
   Cpu,
   Download,
@@ -13,12 +14,14 @@ import {
 } from 'lucide-react';
 import { SUPPORTED_LANGUAGES } from '../data/mockData';
 import type {
+  AbBenchmarkStats,
   AppErrorState,
   LanguageOption,
   MicrophoneDevice,
   SessionLifecycleState,
   SttConfig,
   SttDownloadProgressPayload,
+  SttLatencySnapshot,
   SttStatusCode,
   SubsystemStatusItem,
   SubtitleLine,
@@ -57,6 +60,15 @@ interface DashboardPageProps {
   onToggleSession: () => void;
   onTriggerSample: (customText?: string) => void;
   onClearPreview: () => void;
+  diagnosticModeOpen: boolean;
+  onToggleDiagnosticMode: () => void;
+  latestLatency: SttLatencySnapshot | null;
+  abBenchmarks: {
+    tiny: AbBenchmarkStats | null;
+    base: AbBenchmarkStats | null;
+  };
+  onSwitchDiagnosticModel: (modelId: 'tiny' | 'base') => void;
+  onClearAbBenchmarks: () => void;
 }
 
 export function DashboardPage({
@@ -90,6 +102,12 @@ export function DashboardPage({
   onToggleSession,
   onTriggerSample,
   onClearPreview,
+  diagnosticModeOpen,
+  onToggleDiagnosticMode,
+  latestLatency,
+  abBenchmarks,
+  onSwitchDiagnosticModel,
+  onClearAbBenchmarks,
 }: DashboardPageProps) {
   const isLive = lifecycle === 'live';
   const isBusy =
@@ -383,9 +401,107 @@ export function DashboardPage({
                       </option>
                     ))}
                   </select>
-                  <p className="mt-1.5 text-[11px] text-slate-500">
-                    {activeModelOption?.description}
-                  </p>
+                  <div className="mt-1.5 flex items-center justify-between gap-2">
+                    <p className="text-[11px] text-slate-500">
+                      {activeModelOption?.description}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onToggleDiagnosticMode}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-emerald-300 whitespace-nowrap shrink-0"
+                    >
+                      <Activity className="h-3 w-3" />
+                      <span>
+                        {diagnosticModeOpen
+                          ? 'Tutup Uji A/B'
+                          : 'Uji Latency A/B'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {diagnosticModeOpen && (
+                    <div className="mt-3 rounded-lg border border-slate-800 bg-[#0B0F17] p-3 text-xs space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-slate-200">
+                          Uji Perbandingan CPU INT8 (A vs B)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={onClearAbBenchmarks}
+                          className="text-[11px] text-slate-400 hover:text-slate-200"
+                        >
+                          Reset
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        {(['tiny', 'base'] as const).map((mId) => {
+                          const isSelected = sttConfig.activeModel === mId;
+                          const stats = abBenchmarks[mId];
+                          const label = mId === 'tiny' ? 'A: tiny' : 'B: base';
+                          return (
+                            <button
+                              key={mId}
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => onSwitchDiagnosticModel(mId)}
+                              className={`rounded-md border px-2.5 py-2 text-left transition-colors ${
+                                isSelected
+                                  ? 'border-emerald-500/60 bg-emerald-950/30 text-emerald-200'
+                                  : 'border-slate-800 bg-slate-900/50 text-slate-300 hover:border-slate-700'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between font-semibold">
+                                <span>{label}</span>
+                                <span className="font-mono-tabular text-[11px]">
+                                  {stats ? `${stats.avgTotalMs} ms` : '—'}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 text-[10px] text-slate-400 font-mono-tabular">
+                                {stats
+                                  ? `Whisper avg ${stats.avgWhisperMs} ms (${stats.samples}x)`
+                                  : 'CPU · int8'}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {latestLatency ? (
+                        <div className="border-t border-slate-800/80 pt-2 space-y-1 font-mono-tabular text-[11px] text-slate-300">
+                          <div className="flex items-center justify-between">
+                            <span className="text-emerald-300 font-semibold">
+                              STT latency: {latestLatency.totalLatencyMs} ms
+                            </span>
+                            <span className="text-slate-400">
+                              {latestLatency.isFinal ? 'final' : 'partial'} ·{' '}
+                              {latestLatency.model}
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-slate-400 leading-relaxed">
+                            capture={latestLatency.audioCaptureMs}ms · buffer=
+                            {latestLatency.bufferWaitMs}ms · queue=
+                            {latestLatency.partialQueueWaitMs}ms · whisper=
+                            {latestLatency.whisperInferenceMs}ms · ui=
+                            {latestLatency.uiUpdateMs}ms
+                          </div>
+                          <div className="text-[10px] text-slate-500 leading-relaxed">
+                            mic={latestLatency.micSampleRateHz}Hz/
+                            {latestLatency.micChannels}ch · dur=
+                            {latestLatency.audioWindowMs}ms · rms=
+                            {latestLatency.rms} · peak={latestLatency.peak} ·
+                            segs={latestLatency.segmentCount} · tok=
+                            {latestLatency.tokenCount}
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-slate-500">
+                          Klik Start lalu bicara untuk mengukur latency aktual A
+                          (tiny) vs B (base) pada mikrofon yang sama.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
