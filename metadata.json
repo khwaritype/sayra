@@ -1,0 +1,6 @@
+{
+  "name": "Sayra",
+  "description": "Aplikasi desktop AI live caption dan subtitle real-time lokal untuk streamer, host live, dan content creator.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

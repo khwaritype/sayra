@@ -1,0 +1,19 @@
+[package]
+name = "sayra"
+version = "0.1.0"
+description = "Sayra — Real-time local AI live caption desktop app"
+authors = ["Sayra"]
+edition = "2021"
+
+[lib]
+name = "sayra_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpal = "0.15"
